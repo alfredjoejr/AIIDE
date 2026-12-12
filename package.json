@@ -1,0 +1,10 @@
+{
+  "name": "aiide-web-assets",
+  "private": true,
+  "scripts": {
+    "copy:monaco": "node scripts/copy-monaco.mjs"
+  },
+  "dependencies": {
+    "monaco-editor": "0.58.0"
+  }
+}

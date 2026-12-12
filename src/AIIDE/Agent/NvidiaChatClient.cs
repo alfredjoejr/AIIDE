@@ -1,0 +1,444 @@
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace AIIDE.Agent;
+
+public sealed class NvidiaChatClient
+{
+    public const int TargetEmbeddingDimensions = 1024;
+    private const int DefaultMaxTokens = 8192;
+    private readonly HttpClient _httpClient = new()
+    {
+        Timeout = TimeSpan.FromMinutes(3)
+    };
+
+    private const string ToolDefinitions = """
+        [
+          {
+            "type": "function",
+            "function": {
+              "name": "list_workspace_files",
+              "description": "List files and folders inside the current workspace or a workspace-relative directory.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "directory": { "type": "string", "description": "Optional workspace-relative directory; omit for the workspace root." }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "read_workspace_file",
+              "description": "Read a UTF-8 text file inside the current workspace. Optionally pass 1-based start_line and end_line for large files.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": { "type": "string", "description": "Workspace-relative file path." },
+                  "start_line": { "type": "integer", "description": "Optional 1-based inclusive starting line number." },
+                  "end_line": { "type": "integer", "description": "Optional 1-based inclusive ending line number (max 400 lines per call)." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "search_workspace",
+              "description": "Search text files in the workspace using the lexical and symbol-boosted index.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": { "type": "string", "description": "Text or symbol keywords to find." },
+                  "directory": { "type": "string", "description": "Optional workspace-relative directory." }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "propose_file_edit",
+              "description": "Propose a complete replacement for one workspace text file. This only creates a reviewable proposal; it never writes the file.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": { "type": "string", "description": "Workspace-relative file path." },
+                  "content": { "type": "string", "description": "Complete new text for the file." },
+                  "summary": { "type": "string", "description": "Short explanation of the proposed change." }
+                },
+                "required": ["path", "content", "summary"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "save_semantic_memory",
+              "description": "Save a durable fact, user preference, architectural decision, or coding convention into cross-session semantic memory.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "category": { "type": "string", "enum": ["fact", "preference", "architecture", "convention"], "description": "Memory category." },
+                  "title": { "type": "string", "description": "Short descriptive title." },
+                  "content": { "type": "string", "description": "Concise durable detail to remember across sessions and models." },
+                  "scope": { "type": "string", "enum": ["workspace", "global"], "description": "Optional scope; defaults to workspace. Use global for user-wide preferences." },
+                  "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional search tags." }
+                },
+                "required": ["category", "title", "content"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "search_memory",
+              "description": "Search cross-session semantic and episodic memory using hybrid keyword + vector retrieval.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": { "type": "string", "description": "Search query describing facts, past errors, or decisions." },
+                  "layer": { "type": "string", "enum": ["all", "semantic", "episodic"], "description": "Optional memory layer filter; defaults to all." }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "record_episodic_memory",
+              "description": "Log a past task outcome or error-fix trace into episodic memory so future sessions and models avoid repeating mistakes.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "event_type": { "type": "string", "enum": ["task_outcome", "error_fix"], "description": "Type of episodic trace." },
+                  "summary": { "type": "string", "description": "Short summary of what happened." },
+                  "what_failed": { "type": "string", "description": "Optional description of the failure or pitfall." },
+                  "what_fixed_it": { "type": "string", "description": "Optional description of the fix or working approach." },
+                  "related_files": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace-relative file paths involved." }
+                },
+                "required": ["event_type", "summary"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "save_task_checkpoint",
+              "description": "Save or update a mid-task workflow checkpoint so interrupted multi-step work can resume cleanly across restarts or model switches.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "task_title": { "type": "string", "description": "Short title of the multi-step task." },
+                  "status": { "type": "string", "enum": ["in_progress", "paused", "completed", "abandoned"], "description": "Current workflow state." },
+                  "completed_steps": { "type": "array", "items": { "type": "string" }, "description": "Steps already finished." },
+                  "remaining_steps": { "type": "array", "items": { "type": "string" }, "description": "Steps left to complete." },
+                  "active_files": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace-relative files relevant to the task." },
+                  "notes": { "type": "string", "description": "Optional handoff notes for resuming." }
+                },
+                "required": ["task_title", "status", "completed_steps", "remaining_steps"],
+                "additionalProperties": false
+              }
+            }
+          }
+        ]
+        """;
+
+    public async Task<AiCompletion> CompleteAsync(
+        AiProviderSettings settings,
+        IReadOnlyList<AiMessage> messages,
+        bool includeTools,
+        CancellationToken cancellationToken,
+        int maxTokens = DefaultMaxTokens)
+    {
+        if (string.IsNullOrWhiteSpace(settings.Model))
+        {
+            throw new InvalidOperationException("Set a model name in AI Builder settings.");
+        }
+        var endpoint = BuildEndpoint(settings.BaseUrl, "/chat/completions");
+        var requestBody = new JsonObject
+        {
+            ["model"] = settings.Model,
+            ["messages"] = BuildMessages(messages),
+            ["temperature"] = 0.2,
+            ["max_tokens"] = maxTokens
+        };
+        if (includeTools)
+        {
+            requestBody["tools"] = JsonNode.Parse(ToolDefinitions);
+            requestBody["tool_choice"] = "auto";
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json")
+        };
+        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
+        }
+
+        using var response = await _httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
+        var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException(
+                $"NVIDIA-compatible API returned {(int)response.StatusCode} ({response.ReasonPhrase}): {ReadErrorMessage(responseBody)}",
+                null,
+                response.StatusCode);
+        }
+
+        using var document = JsonDocument.Parse(responseBody);
+        var choice = document.RootElement.GetProperty("choices")[0];
+        var assistant = choice.GetProperty("message");
+        var content = assistant.TryGetProperty("content", out var contentElement) &&
+                      contentElement.ValueKind == JsonValueKind.String
+            ? contentElement.GetString()
+            : null;
+
+        var toolCalls = new List<AiToolCall>();
+        if (assistant.TryGetProperty("tool_calls", out var toolCallsElement) &&
+            toolCallsElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var call in toolCallsElement.EnumerateArray())
+            {
+                var function = call.GetProperty("function");
+                var arguments = function.GetProperty("arguments");
+                toolCalls.Add(new AiToolCall(
+                    call.TryGetProperty("id", out var idElement) ? idElement.GetString() ?? Guid.NewGuid().ToString("N") : Guid.NewGuid().ToString("N"),
+                    function.GetProperty("name").GetString() ?? string.Empty,
+                    arguments.ValueKind == JsonValueKind.String
+                        ? arguments.GetString() ?? "{}"
+                        : arguments.GetRawText()));
+            }
+        }
+
+        var promptTokens = 0;
+        var completionTokens = 0;
+        if (document.RootElement.TryGetProperty("usage", out var usage))
+        {
+            if (usage.TryGetProperty("prompt_tokens", out var promptElement))
+            {
+                promptTokens = promptElement.GetInt32();
+            }
+            if (usage.TryGetProperty("completion_tokens", out var completionElement))
+            {
+                completionTokens = completionElement.GetInt32();
+            }
+        }
+
+        return new AiCompletion(content, toolCalls, promptTokens, completionTokens);
+    }
+
+    public async Task<float[]?> CreateEmbeddingAsync(
+        AiProviderSettings settings,
+        string text,
+        bool isQuery,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(settings.EmbeddingModel) || string.IsNullOrWhiteSpace(text))
+        {
+            return null;
+        }
+
+        try
+        {
+            var endpoint = BuildEndpoint(settings.BaseUrl, "/embeddings");
+            var model = settings.EmbeddingModel.Trim();
+            var inputText = text.Length > 8000 ? text[..8000] : text;
+
+            var requestBody = new JsonObject
+            {
+                ["model"] = model,
+                ["input"] = new JsonArray(inputText)
+            };
+
+            if (endpoint.Host.EndsWith("nvidia.com", StringComparison.OrdinalIgnoreCase) ||
+                model.StartsWith("nvidia/", StringComparison.OrdinalIgnoreCase))
+            {
+                requestBody["input_type"] = isQuery ? "query" : "passage";
+                requestBody["truncate"] = "END";
+            }
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            {
+                Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
+            }
+
+            using var response = await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+            using var document = JsonDocument.Parse(responseBody);
+            if (!document.RootElement.TryGetProperty("data", out var dataElement) ||
+                dataElement.ValueKind != JsonValueKind.Array ||
+                dataElement.GetArrayLength() == 0)
+            {
+                return null;
+            }
+
+            var embeddingElement = dataElement[0].GetProperty("embedding");
+            if (embeddingElement.ValueKind != JsonValueKind.Array || embeddingElement.GetArrayLength() == 0)
+            {
+                return null;
+            }
+
+            var raw = new float[embeddingElement.GetArrayLength()];
+            var index = 0;
+            foreach (var item in embeddingElement.EnumerateArray())
+            {
+                raw[index++] = item.GetSingle();
+            }
+
+            return NormalizeToTargetDimensions(raw);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch
+        {
+            // Fall back gracefully to keyword-only search if embedding generation is unavailable.
+            return null;
+        }
+    }
+
+    public static float[] NormalizeToTargetDimensions(ReadOnlySpan<float> source)
+    {
+        var copyCount = Math.Min(source.Length, TargetEmbeddingDimensions);
+        var result = new float[TargetEmbeddingDimensions];
+        double normSq = 0;
+        for (var i = 0; i < copyCount; i++)
+        {
+            var value = source[i];
+            if (float.IsNaN(value) || float.IsInfinity(value))
+            {
+                value = 0f;
+            }
+            result[i] = value;
+            normSq += (double)value * value;
+        }
+
+        if (normSq > 0)
+        {
+            var invNorm = (float)(1.0 / Math.Sqrt(normSq));
+            for (var i = 0; i < copyCount; i++)
+            {
+                result[i] *= invNorm;
+            }
+        }
+
+        return result;
+    }
+
+    private static JsonArray BuildMessages(IReadOnlyList<AiMessage> messages)
+    {
+        var result = new JsonArray();
+        foreach (var source in messages)
+        {
+            var message = new JsonObject { ["role"] = source.Role };
+            if (source.Content is not null)
+            {
+                message["content"] = source.Content;
+            }
+            if (source.ToolCallId is not null)
+            {
+                message["tool_call_id"] = source.ToolCallId;
+            }
+            if (source.Name is not null)
+            {
+                message["name"] = source.Name;
+            }
+            if (source.ToolCallsJson is not null)
+            {
+                message["tool_calls"] = JsonNode.Parse(source.ToolCallsJson);
+            }
+            result.Add(message);
+        }
+        return result;
+    }
+
+    private static Uri BuildEndpoint(string baseUrl, string suffixPath)
+    {
+        if (!Uri.TryCreate(baseUrl.Trim().TrimEnd('/'), UriKind.Absolute, out var baseUri))
+        {
+            throw new InvalidOperationException("Set a valid absolute API base URL in AI Builder settings.");
+        }
+        if (baseUri.Query.Length > 0 || baseUri.Fragment.Length > 0)
+        {
+            throw new InvalidOperationException("The API base URL must not include a query string or fragment.");
+        }
+
+        var isLocalHttp = baseUri.Scheme == Uri.UriSchemeHttp &&
+                          (baseUri.IsLoopback ||
+                           string.Equals(baseUri.Host, "localhost", StringComparison.OrdinalIgnoreCase));
+        if (baseUri.Scheme != Uri.UriSchemeHttps && !isLocalHttp)
+        {
+            throw new InvalidOperationException("Use HTTPS for remote APIs. HTTP is allowed only for a local NIM endpoint.");
+        }
+
+        if (baseUri.Scheme != Uri.UriSchemeHttp &&
+            baseUri.Scheme != Uri.UriSchemeHttps)
+        {
+            throw new InvalidOperationException("The API base URL must use HTTP or HTTPS.");
+        }
+
+        var path = baseUri.AbsolutePath.TrimEnd('/');
+        if (path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+        {
+            var root = baseUri.AbsoluteUri.TrimEnd('/');
+            root = root[..^"/chat/completions".Length];
+            return new Uri($"{root}{suffixPath}");
+        }
+
+        return new Uri($"{baseUri.AbsoluteUri.TrimEnd('/')}{suffixPath}");
+    }
+
+    private static string ReadErrorMessage(string body)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.TryGetProperty("error", out var error))
+            {
+                if (error.ValueKind == JsonValueKind.Object &&
+                    error.TryGetProperty("message", out var message))
+                {
+                    return message.GetString() ?? "Request failed.";
+                }
+                return error.ToString();
+            }
+        }
+        catch (JsonException)
+        {
+            return string.IsNullOrWhiteSpace(body) ? "Request failed." : body;
+        }
+        return string.IsNullOrWhiteSpace(body) ? "Request failed." : body;
+    }
+}

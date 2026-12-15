@@ -6,15 +6,18 @@ namespace AIIDE.Configuration;
 
 public sealed class AiSettingsStore
 {
+    private const int MaxRecentWorkspaces = 8;
     private readonly string _settingsPath;
     private readonly string _credentialPath;
     private readonly string _supabaseSessionPath;
 
-    public AiSettingsStore()
+    public AiSettingsStore(string? baseDirectory = null)
     {
-        var directory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "AIIDE");
+        var directory = string.IsNullOrWhiteSpace(baseDirectory)
+            ? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "AIIDE")
+            : baseDirectory;
         _settingsPath = Path.Combine(directory, "ai-settings.json");
         _credentialPath = Path.Combine(directory, "nvidia-api-key.bin");
         _supabaseSessionPath = Path.Combine(directory, "supabase-session.bin");
@@ -25,33 +28,45 @@ public sealed class AiSettingsStore
         var settings = AiProviderSettings.Default;
         if (File.Exists(_settingsPath))
         {
-            var json = await File.ReadAllTextAsync(_settingsPath);
-            var saved = JsonSerializer.Deserialize<PersistedSettings>(json);
-            if (saved is not null)
+            try
             {
-                settings = settings with
+                var json = await File.ReadAllTextAsync(_settingsPath);
+                var saved = JsonSerializer.Deserialize<PersistedSettings>(json);
+                if (saved is not null)
                 {
-                    BaseUrl = string.IsNullOrWhiteSpace(saved.BaseUrl)
-                        ? settings.BaseUrl
-                        : saved.BaseUrl,
-                    Model = string.IsNullOrWhiteSpace(saved.Model)
-                        ? settings.Model
-                        : saved.Model,
-                    EmbeddingModel = saved.EmbeddingModel ?? string.Empty,
-                    SupabaseUrl = string.IsNullOrWhiteSpace(saved.SupabaseUrl)
-                        ? AiProviderSettings.DefaultSupabaseUrl
-                        : saved.SupabaseUrl,
-                    SupabasePublishableKey = string.IsNullOrWhiteSpace(saved.SupabasePublishableKey)
-                        ? AiProviderSettings.DefaultSupabasePublishableKey
-                        : saved.SupabasePublishableKey,
-                    SupabaseUserEmail = saved.SupabaseUserEmail ?? string.Empty
-                };
+                    var editMode = string.Equals(saved.EditMode, "auto", StringComparison.OrdinalIgnoreCase)
+                        ? AiEditMode.Auto
+                        : AiEditMode.Review;
+                    settings = settings with
+                    {
+                        BaseUrl = string.IsNullOrWhiteSpace(saved.BaseUrl)
+                            ? settings.BaseUrl
+                            : saved.BaseUrl,
+                        Model = string.IsNullOrWhiteSpace(saved.Model)
+                            ? settings.Model
+                            : saved.Model,
+                        EmbeddingModel = saved.EmbeddingModel ?? string.Empty,
+                        SupabaseUrl = string.IsNullOrWhiteSpace(saved.SupabaseUrl)
+                            ? AiProviderSettings.DefaultSupabaseUrl
+                            : saved.SupabaseUrl,
+                        SupabasePublishableKey = string.IsNullOrWhiteSpace(saved.SupabasePublishableKey)
+                            ? AiProviderSettings.DefaultSupabasePublishableKey
+                            : saved.SupabasePublishableKey,
+                        SupabaseUserEmail = saved.SupabaseUserEmail ?? string.Empty,
+                        EditMode = editMode,
+                        LastWorkspacePath = saved.LastWorkspacePath?.Trim() ?? string.Empty,
+                        RecentWorkspaces = NormalizeWorkspaceList(saved.RecentWorkspaces),
+                        AgentPanelVisible = saved.AgentPanelVisible ?? false
+                    };
+                }
+            }
+            catch
+            {
+                // Keep defaults if settings JSON is unreadable, without discarding DPAPI credentials.
             }
         }
 
-        var apiKey = File.Exists(_credentialPath)
-            ? await ReadProtectedStringAsync(_credentialPath)
-            : string.Empty;
+        var apiKey = await ReloadSavedApiKeyAsync();
 
         var session = File.Exists(_supabaseSessionPath)
             ? await ReadSupabaseSessionAsync()
@@ -68,21 +83,33 @@ public sealed class AiSettingsStore
         };
     }
 
+    public async Task<string> ReloadSavedApiKeyAsync()
+    {
+        if (!File.Exists(_credentialPath))
+        {
+            return string.Empty;
+        }
+        try
+        {
+            return await ReadProtectedStringAsync(_credentialPath);
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    public async Task SavePreferencesOnlyAsync(AiProviderSettings settings)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath)!);
+        var json = BuildPersistedJson(settings);
+        await WriteAtomicallyAsync(_settingsPath, Encoding.UTF8.GetBytes(json));
+    }
+
     public async Task SaveAsync(AiProviderSettings settings, bool clearApiKey)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath)!);
-        var persisted = new PersistedSettings(
-            settings.BaseUrl.Trim(),
-            settings.Model.Trim(),
-            settings.EmbeddingModel.Trim(),
-            string.IsNullOrWhiteSpace(settings.SupabaseUrl)
-                ? AiProviderSettings.DefaultSupabaseUrl
-                : settings.SupabaseUrl.Trim(),
-            string.IsNullOrWhiteSpace(settings.SupabasePublishableKey)
-                ? AiProviderSettings.DefaultSupabasePublishableKey
-                : settings.SupabasePublishableKey.Trim(),
-            settings.SupabaseUserEmail.Trim());
-        var json = JsonSerializer.Serialize(persisted, new JsonSerializerOptions { WriteIndented = true });
+        var json = BuildPersistedJson(settings);
         await WriteAtomicallyAsync(_settingsPath, Encoding.UTF8.GetBytes(json));
 
         if (clearApiKey)
@@ -96,6 +123,54 @@ public sealed class AiSettingsStore
         {
             await WriteProtectedStringAsync(_credentialPath, settings.ApiKey.Trim());
         }
+    }
+
+    private static string BuildPersistedJson(AiProviderSettings settings)
+    {
+        var persisted = new PersistedSettings(
+            settings.BaseUrl.Trim(),
+            settings.Model.Trim(),
+            settings.EmbeddingModel.Trim(),
+            string.IsNullOrWhiteSpace(settings.SupabaseUrl)
+                ? AiProviderSettings.DefaultSupabaseUrl
+                : settings.SupabaseUrl.Trim(),
+            string.IsNullOrWhiteSpace(settings.SupabasePublishableKey)
+                ? AiProviderSettings.DefaultSupabasePublishableKey
+                : settings.SupabasePublishableKey.Trim(),
+            settings.SupabaseUserEmail.Trim(),
+            settings.EditMode == AiEditMode.Auto ? "auto" : "review",
+            settings.LastWorkspacePath.Trim(),
+            NormalizeWorkspaceList(settings.RecentWorkspaces),
+            settings.AgentPanelVisible);
+        return JsonSerializer.Serialize(persisted, new JsonSerializerOptions { WriteIndented = true });
+    }
+
+    private static string[] NormalizeWorkspaceList(IEnumerable<string>? paths)
+    {
+        if (paths is null)
+        {
+            return [];
+        }
+
+        var result = new List<string>(MaxRecentWorkspaces);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in paths)
+        {
+            var trimmed = raw?.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                continue;
+            }
+            if (seen.Add(trimmed))
+            {
+                result.Add(trimmed);
+                if (result.Count >= MaxRecentWorkspaces)
+                {
+                    break;
+                }
+            }
+        }
+        return [.. result];
     }
 
     public async Task SaveSupabaseSessionAsync(string accessToken, string refreshToken, string userEmail)
@@ -185,7 +260,11 @@ public sealed class AiSettingsStore
         string? EmbeddingModel = null,
         string? SupabaseUrl = null,
         string? SupabasePublishableKey = null,
-        string? SupabaseUserEmail = null);
+        string? SupabaseUserEmail = null,
+        string? EditMode = null,
+        string? LastWorkspacePath = null,
+        string[]? RecentWorkspaces = null,
+        bool? AgentPanelVisible = null);
 
     private sealed record PersistedSupabaseSession(
         string AccessToken,

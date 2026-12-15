@@ -32,6 +32,7 @@ public sealed class WorkspaceTools
     private IMemoryToolHandler? _memoryToolHandler;
     private List<IndexedWorkspaceFile>? _index;
     private bool _indexTruncated;
+    private readonly List<PendingFileEdit> _autoAppliedEdits = [];
 
     public WorkspaceTools(string rootPath, IMemoryToolHandler? memoryToolHandler = null)
     {
@@ -40,6 +41,19 @@ public sealed class WorkspaceTools
     }
 
     public PendingFileEdit? PendingEdit { get; private set; }
+    public bool AutoApplyEdits { get; set; }
+    public IReadOnlySet<string>? DirtyOpenFilePaths { get; set; }
+
+    public IReadOnlyList<PendingFileEdit> DrainAutoAppliedEdits()
+    {
+        if (_autoAppliedEdits.Count == 0)
+        {
+            return [];
+        }
+        var copy = _autoAppliedEdits.ToArray();
+        _autoAppliedEdits.Clear();
+        return copy;
+    }
 
     public void SetMemoryToolHandler(IMemoryToolHandler? handler)
     {
@@ -110,6 +124,13 @@ public sealed class WorkspaceTools
             throw new InvalidOperationException("This edit is no longer the active proposal.");
         }
 
+        await WriteEditToDiskAsync(edit, cancellationToken);
+        PendingEdit = null;
+        InvalidateIndex();
+    }
+
+    private async Task WriteEditToDiskAsync(PendingFileEdit edit, CancellationToken cancellationToken)
+    {
         var target = ResolvePath(edit.RelativePath, allowRoot: false);
         var newBytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(edit.NewContent);
         if (newBytes.Length > MaxProposedFileBytes)
@@ -122,6 +143,12 @@ public sealed class WorkspaceTools
             if (File.Exists(target) || Directory.Exists(target))
             {
                 throw new IOException("The new file path now exists. Review the workspace and ask the assistant to propose again.");
+            }
+
+            var parentDir = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                Directory.CreateDirectory(parentDir);
             }
 
             await using var newFile = new FileStream(
@@ -159,9 +186,6 @@ public sealed class WorkspaceTools
                 }
             }
         }
-
-        PendingEdit = null;
-        InvalidateIndex();
     }
 
     public void DiscardPendingEdit(PendingFileEdit edit)
@@ -515,37 +539,47 @@ public sealed class WorkspaceTools
         if (exists)
         {
             var originalBytes = await File.ReadAllBytesAsync(path, cancellationToken);
-            if (originalBytes.Length > MaxTextFileBytes)
+            if (originalBytes.Length > MaxProposedFileBytes)
             {
-                throw new InvalidOperationException("The existing file exceeds the 80 KB context limit.");
+                throw new InvalidOperationException("The existing file exceeds the 512 KB edit limit.");
             }
             originalContent = DecodeTextFile(originalBytes);
             originalHash = Convert.ToHexString(SHA256.HashData(originalBytes));
         }
-        else
-        {
-            var parent = Path.GetDirectoryName(path)
-                ?? throw new InvalidOperationException("The proposal path must name a file inside the workspace.");
-            if (!Directory.Exists(parent))
-            {
-                throw new DirectoryNotFoundException("The parent directory for a new file must already exist.");
-            }
-        }
 
         var relative = Path.GetRelativePath(_rootPath, path).Replace('\\', '/');
-        PendingEdit = new PendingFileEdit(
+        var edit = new PendingFileEdit(
             relative,
             path,
             summary,
             originalContent,
             originalHash,
             newContent);
+
+        var isDirtyInEditor = DirtyOpenFilePaths?.Contains(path) == true;
+        if (AutoApplyEdits && !isDirtyInEditor)
+        {
+            await WriteEditToDiskAsync(edit, cancellationToken);
+            InvalidateIndex();
+            _autoAppliedEdits.Add(edit);
+            return JsonSerializer.Serialize(new
+            {
+                status = "applied",
+                path = relative,
+                summary,
+                message = "Auto (Turbo) mode: change applied directly to disk."
+            });
+        }
+
+        PendingEdit = edit;
         return JsonSerializer.Serialize(new
         {
             status = "pending_review",
             path = relative,
             summary,
-            message = "The change has not been applied. The user must review it in AIIDE."
+            message = isDirtyInEditor
+                ? "The file has unsaved editor changes, so this edit was staged for manual review."
+                : "The change has not been applied. The user must review it in AIIDE."
         });
     }
 
@@ -713,6 +747,72 @@ public sealed class WorkspaceTools
             throw new IOException(
                 $"'{edit.RelativePath}' changed after the proposal was created. No changes were applied.");
         }
+    }
+
+    public static bool TryValidateInlineRelativePath(
+        string rawInput,
+        string targetDir,
+        string workspaceRoot,
+        bool isDirectory,
+        out string resolvedFullPath,
+        out string error)
+    {
+        resolvedFullPath = string.Empty;
+        var trimmed = rawInput.Trim().Replace('/', Path.DirectorySeparatorChar);
+        trimmed = trimmed.TrimEnd(Path.DirectorySeparatorChar);
+
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            error = isDirectory ? "Enter a folder name." : "Enter a file name.";
+            return false;
+        }
+
+        if (Path.IsPathRooted(trimmed))
+        {
+            error = "Use a relative name or path (not a rooted path).";
+            return false;
+        }
+
+        var segments = trimmed.Split(Path.DirectorySeparatorChar, StringSplitOptions.None);
+        var invalidChars = Path.GetInvalidFileNameChars();
+        foreach (var segment in segments)
+        {
+            if (string.IsNullOrWhiteSpace(segment) ||
+                segment is "." or ".." ||
+                segment.IndexOfAny(invalidChars) >= 0 ||
+                segment.EndsWith(' ') ||
+                segment.EndsWith('.'))
+            {
+                error = "Invalid file or folder name segment.";
+                return false;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(workspaceRoot) || string.IsNullOrWhiteSpace(targetDir))
+        {
+            error = "Open a folder first.";
+            return false;
+        }
+
+        var rootFull = Path.GetFullPath(workspaceRoot)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var rootPrefix = rootFull + Path.DirectorySeparatorChar;
+        var candidate = Path.GetFullPath(Path.Combine(targetDir, trimmed));
+        if (!candidate.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            error = "Path must stay inside the open workspace.";
+            return false;
+        }
+
+        if (File.Exists(candidate) || Directory.Exists(candidate))
+        {
+            error = "A file or folder with that name already exists.";
+            return false;
+        }
+
+        resolvedFullPath = candidate;
+        error = string.Empty;
+        return true;
     }
 
     private sealed record IndexedWorkspaceFile(string RelativePath, string[] Lines);

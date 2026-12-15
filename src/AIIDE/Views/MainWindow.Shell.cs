@@ -27,7 +27,7 @@ public sealed partial class MainWindow : Window
     private bool _panelMaximized;
 
     private bool _agentVisible;
-    private double _savedAgentWidth = 380;
+    private double _savedAgentWidth = 340;
 
     private bool _wordWrap;
     private bool _minimap = true;
@@ -51,7 +51,7 @@ public sealed partial class MainWindow : Window
             presenter.IsMinimizable = true;
             presenter.IsResizable = true;
         }
-        AppWindow.Resize(new SizeInt32(1400, 880));
+        FitWindowToDisplayWorkArea();
 
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
@@ -73,10 +73,17 @@ public sealed partial class MainWindow : Window
 
         RegisterKeyboardAccelerators();
 
+        WorkspaceLayout.SizeChanged += (_, _) => ClampWorkspaceColumns();
+        WelcomePage.SizeChanged += (_, _) => UpdateWelcomeColumnsLayout();
+
         SideBarSplitter.DragDelta += delta =>
         {
-            _savedSideBarWidth = Math.Clamp(SideBarColumn.ActualWidth + delta, 170, 600);
+            var maxSideBar = WorkspaceLayout.ActualWidth > 0
+                ? Math.Max(170, WorkspaceLayout.ActualWidth - 48 - (_agentVisible ? AiColumn.ActualWidth + 4 : 0) - 260 - 4)
+                : 600;
+            _savedSideBarWidth = Math.Clamp(SideBarColumn.ActualWidth + delta, 170, Math.Min(600, maxSideBar));
             SideBarColumn.Width = new GridLength(_savedSideBarWidth);
+            ClampWorkspaceColumns();
         };
 
         PanelSplitter.DragDelta += delta =>
@@ -94,8 +101,12 @@ public sealed partial class MainWindow : Window
 
         AiSplitter.DragDelta += delta =>
         {
-            _savedAgentWidth = Math.Clamp(AiColumn.ActualWidth - delta, 280, 720);
+            var maxAgent = WorkspaceLayout.ActualWidth > 0
+                ? Math.Max(250, WorkspaceLayout.ActualWidth - 48 - (_sideBarVisible ? SideBarColumn.ActualWidth + 4 : 0) - 260 - 4)
+                : 720;
+            _savedAgentWidth = Math.Clamp(AiColumn.ActualWidth - delta, 250, Math.Min(720, maxAgent));
             AiColumn.Width = new GridLength(_savedAgentWidth);
+            ClampWorkspaceColumns();
         };
 
         _tabs.CollectionChanged += (_, _) => UpdateWelcomeVisibility();
@@ -161,6 +172,7 @@ public sealed partial class MainWindow : Window
             (VirtualKeyModifiers.Control, VirtualKey.J, "view.togglePanel"),
             (VirtualKeyModifiers.Control, (VirtualKey)192, "terminal.toggle"),
             (VirtualKeyModifiers.Control | VirtualKeyModifiers.Menu, VirtualKey.B, "view.toggleAgent"),
+            (VirtualKeyModifiers.Control | VirtualKeyModifiers.Menu, VirtualKey.M, "agent.toggleMode"),
             (VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, VirtualKey.E, "view.explorer"),
             (VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, VirtualKey.F, "view.search"),
             (VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, VirtualKey.G, "view.scm"),
@@ -239,6 +251,11 @@ public sealed partial class MainWindow : Window
         SideBarSplitter.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
 
         UpdateActivityIndicators();
+        ClampWorkspaceColumns();
+        if (visible)
+        {
+            DispatcherQueue.TryEnqueue(() => AiPromptBox.Focus(FocusState.Programmatic));
+        }
     }
 
     private void UpdateActivityIndicators()
@@ -342,6 +359,86 @@ public sealed partial class MainWindow : Window
         AiSplitterColumn.Width = visible ? new GridLength(4) : new GridLength(0);
 
         UpdateActivityIndicators();
+        ClampWorkspaceColumns();
+        if (_aiStorageReady && _aiSettings.AgentPanelVisible != visible)
+        {
+            _aiSettings = _aiSettings with { AgentPanelVisible = visible };
+            _ = PersistPreferencesSilentlyAsync();
+        }
+        if (visible)
+        {
+            DispatcherQueue.TryEnqueue(() => AiPromptBox.Focus(FocusState.Programmatic));
+        }
+    }
+
+    private void FitWindowToDisplayWorkArea()
+    {
+        var displayArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary);
+        if (displayArea is not null && displayArea.WorkArea is { Width: > 0, Height: > 0 } area)
+        {
+            var targetWidth = Math.Min(Math.Max(1100, (int)(area.Width * 0.90)), Math.Max(800, area.Width - 32));
+            var targetHeight = Math.Min(Math.Max(720, (int)(area.Height * 0.90)), Math.Max(600, area.Height - 32));
+            var posX = area.X + Math.Max(0, (area.Width - targetWidth) / 2);
+            var posY = area.Y + Math.Max(0, (area.Height - targetHeight) / 2);
+            AppWindow.MoveAndResize(new RectInt32(posX, posY, targetWidth, targetHeight));
+        }
+        else
+        {
+            AppWindow.Resize(new SizeInt32(1280, 800));
+        }
+    }
+
+    private void ClampWorkspaceColumns()
+    {
+        if (WorkspaceLayout.ActualWidth <= 0)
+        {
+            return;
+        }
+
+        var reserved = 48.0 + 260.0 + (_sideBarVisible ? 4.0 : 0.0) + (_agentVisible ? 4.0 : 0.0);
+        var availableForSidebars = Math.Max(220.0, WorkspaceLayout.ActualWidth - reserved);
+
+        if (_sideBarVisible && _agentVisible)
+        {
+            var sideWidth = Math.Clamp(_savedSideBarWidth, 170.0, Math.Max(170.0, availableForSidebars - 260.0));
+            var agentWidth = Math.Clamp(_savedAgentWidth, 250.0, Math.Max(250.0, availableForSidebars - sideWidth));
+            SideBarColumn.Width = new GridLength(sideWidth);
+            AiColumn.Width = new GridLength(agentWidth);
+        }
+        else if (_sideBarVisible)
+        {
+            var sideWidth = Math.Clamp(_savedSideBarWidth, 170.0, Math.Max(170.0, availableForSidebars));
+            SideBarColumn.Width = new GridLength(sideWidth);
+        }
+        else if (_agentVisible)
+        {
+            var agentWidth = Math.Clamp(_savedAgentWidth, 250.0, Math.Max(250.0, availableForSidebars));
+            AiColumn.Width = new GridLength(agentWidth);
+        }
+    }
+
+    private void UpdateWelcomeColumnsLayout()
+    {
+        if (WelcomePage.ActualWidth > 0 && WelcomePage.ActualWidth < 560)
+        {
+            Grid.SetRow(WelcomeStartPanel, 0);
+            Grid.SetColumn(WelcomeStartPanel, 0);
+            Grid.SetColumnSpan(WelcomeStartPanel, 2);
+
+            Grid.SetRow(WelcomeWalkthroughsPanel, 1);
+            Grid.SetColumn(WelcomeWalkthroughsPanel, 0);
+            Grid.SetColumnSpan(WelcomeWalkthroughsPanel, 2);
+        }
+        else
+        {
+            Grid.SetRow(WelcomeStartPanel, 0);
+            Grid.SetColumn(WelcomeStartPanel, 0);
+            Grid.SetColumnSpan(WelcomeStartPanel, 1);
+
+            Grid.SetRow(WelcomeWalkthroughsPanel, 0);
+            Grid.SetColumn(WelcomeWalkthroughsPanel, 1);
+            Grid.SetColumnSpan(WelcomeWalkthroughsPanel, 1);
+        }
     }
 
     private void SearchReplaceToggle_Click(object sender, RoutedEventArgs e)
@@ -469,7 +566,7 @@ public sealed partial class MainWindow : Window
                 ShowComingSoon("Open Workspace from File");
                 break;
             case "file.openRecent":
-                ShowComingSoon("Open Recent");
+                OpenFolderButton_Click(this, new RoutedEventArgs());
                 break;
             case "file.addFolder":
                 ShowComingSoon("Add Folder to Workspace");
@@ -499,7 +596,7 @@ public sealed partial class MainWindow : Window
                 ShowComingSoon("Revert File");
                 break;
             case "file.closeFolder":
-                ShowComingSoon("Close Folder");
+                await CloseWorkspaceFolderAsync();
                 break;
 
             // Edit -> Monaco actions
@@ -743,13 +840,17 @@ public sealed partial class MainWindow : Window
                 CollapseAllDirectories();
                 break;
             case "explorer.newFolder":
-                ShowComingSoon("New Folder");
+                BeginInlineExplorerCreate(isDirectory: true);
                 break;
             case "explorer.actions":
                 ShowComingSoon("Explorer Actions");
                 break;
             case "agent.newChat":
-                ShowComingSoon("New Agent Chat");
+                await StartNewAgentChatAsync();
+                break;
+            case "agent.toggleMode":
+                await SetAgentEditModeAsync(
+                    _aiSettings.EditMode == AiEditMode.Auto ? AiEditMode.Review : AiEditMode.Auto);
                 break;
 
             // Help

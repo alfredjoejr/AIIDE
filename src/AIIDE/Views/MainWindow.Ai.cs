@@ -1,26 +1,97 @@
 using System.Text.Json;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.System;
+using Windows.UI.Core;
 
 namespace AIIDE.Views;
 
 public sealed partial class MainWindow : Window
 {
+    private CancellationTokenSource? _aiTurnCts;
+
     private async Task InitializeAiAsync()
     {
+        _aiMessages.CollectionChanged += (_, _) => UpdateAiEmptyState();
+        UpdateAiEmptyState();
+
         try
         {
             await _aiMemoryStore.InitializeAsync();
             _aiSettings = await _aiSettingsStore.LoadAsync();
             _aiStorageReady = true;
-            AiUsageText.Text = "Open a folder to start";
+            AiUsageText.Text = "Ready";
+            UpdateEditModeUi();
+            UpdateRecentWorkspacesUi();
             UpdateModelStatusText();
+            UpdateAiEmptyState();
+
+            if (_aiSettings.AgentPanelVisible)
+            {
+                SetAgentVisible(true);
+            }
+
+            if (string.IsNullOrWhiteSpace(_workspacePath) &&
+                !string.IsNullOrWhiteSpace(_aiSettings.LastWorkspacePath) &&
+                Directory.Exists(_aiSettings.LastWorkspacePath))
+            {
+                _pendingTerminalDirectory = _aiSettings.LastWorkspacePath;
+                await OpenWorkspaceFolderAsync(
+                    _aiSettings.LastWorkspacePath,
+                    promptOnUnsaved: false,
+                    persistWorkspace: false,
+                    isStartupRestore: true);
+            }
         }
         catch (Exception exception)
         {
             SetStatus($"AI storage could not start: {exception.Message}");
             AiUsageText.Text = "AI storage unavailable";
         }
+    }
+
+    private async Task EnsureApiKeyLoadedAsync()
+    {
+        if (!string.IsNullOrWhiteSpace(_aiSettings.ApiKey))
+        {
+            return;
+        }
+        var savedKey = await _aiSettingsStore.ReloadSavedApiKeyAsync();
+        if (!string.IsNullOrWhiteSpace(savedKey))
+        {
+            _aiSettings = _aiSettings with { ApiKey = savedKey };
+        }
+    }
+
+    private async Task PersistPreferencesSilentlyAsync()
+    {
+        try
+        {
+            await _aiSettingsStore.SavePreferencesOnlyAsync(_aiSettings);
+        }
+        catch
+        {
+            // Keep UI responsive if preference write fails transiently.
+        }
+    }
+
+    private static string MaskApiKey(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return string.Empty;
+        }
+        var trimmed = key.Trim();
+        if (trimmed.Length < 10)
+        {
+            return "\u2022\u2022\u2022\u2022";
+        }
+        var prefix = trimmed.StartsWith("nvapi-", StringComparison.OrdinalIgnoreCase)
+            ? "nvapi-"
+            : trimmed[..Math.Min(4, trimmed.Length)];
+        return $"{prefix}\u2022\u2022\u2022\u2022{trimmed[^4..]}";
     }
 
     private async Task OnSupabaseSessionRefreshedAsync(SupabaseAuthSession session)
@@ -63,6 +134,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        await EnsureApiKeyLoadedAsync();
         try
         {
             _aiAgent.SetWorkspace(workspacePath);
@@ -89,10 +161,12 @@ public sealed partial class MainWindow : Window
             if (savedEdit is not null)
             {
                 _aiAgent.RestorePendingEdit(savedEdit);
-                UpdatePendingEditUi(savedEdit);
             }
+            UpdatePendingEditUi(savedEdit);
 
             await RefreshAiUsageAsync();
+            UpdateAiEmptyState();
+            UpdateModelStatusText();
             if (_aiSettings.HasSupabaseSession)
             {
                 _ = SyncWorkspaceSilentlyAsync(workspacePath);
@@ -182,6 +256,7 @@ public sealed partial class MainWindow : Window
             private async void AiSettingsButton_Click(object sender, RoutedEventArgs e)
             {
                 await _aiInitialization;
+                await EnsureApiKeyLoadedAsync();
                 var baseUrlBox = new TextBox
                 {
                     Header = "API base URL",
@@ -190,10 +265,54 @@ public sealed partial class MainWindow : Window
                 };
                 var modelBox = new TextBox
                 {
-                    Header = "Chat model (switch anytime â€” memory is model-agnostic)",
+                    Header = "Chat model (switch anytime \u2014 memory is model-agnostic)",
                     Text = _aiSettings.Model,
                     PlaceholderText = "nvidia/nemotron-3-ultra-550b-a55b"
                 };
+
+                Button CreatePresetButton(string label, string modelId)
+                {
+                    var btn = new Button
+                    {
+                        Content = label,
+                        FontSize = 11,
+                        Padding = new Thickness(8, 5, 8, 5),
+                        HorizontalAlignment = HorizontalAlignment.Stretch
+                    };
+                    btn.Click += (_, _) => modelBox.Text = modelId;
+                    return btn;
+                }
+
+                var presetGrid = new Grid
+                {
+                    ColumnSpacing = 6,
+                    RowSpacing = 6,
+                    ColumnDefinitions =
+                    {
+                        new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                        new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }
+                    },
+                    RowDefinitions =
+                    {
+                        new RowDefinition { Height = GridLength.Auto },
+                        new RowDefinition { Height = GridLength.Auto }
+                    }
+                };
+                var presetButtons = new (string Label, string ModelId, int Row, int Col)[]
+                {
+                    ("nemotron-3-ultra-550b", "nvidia/nemotron-3-ultra-550b-a55b", 0, 0),
+                    ("nemotron-super-49b", "nvidia/llama-3.3-nemotron-super-49b-v1", 0, 1),
+                    ("nemotron-ultra-253b", "nvidia/llama-3.1-nemotron-ultra-253b-v1", 1, 0),
+                    ("nemotron-nano-8b", "nvidia/llama-3.1-nemotron-nano-8b-v1", 1, 1)
+                };
+                foreach (var (label, modelId, row, col) in presetButtons)
+                {
+                    var btn = CreatePresetButton(label, modelId);
+                    Grid.SetRow(btn, row);
+                    Grid.SetColumn(btn, col);
+                    presetGrid.Children.Add(btn);
+                }
+
                 var embeddingModelBox = new TextBox
                 {
                     Header = "Embedding model (optional, enables pgvector + local vector search)",
@@ -207,13 +326,89 @@ public sealed partial class MainWindow : Window
                 };
                 var savedKeyLabel = new TextBlock
                 {
+                    TextWrapping = TextWrapping.Wrap,
                     Text = string.IsNullOrEmpty(_aiSettings.ApiKey)
                         ? "No API key is saved."
-                        : "A key is saved encrypted for your Windows user.",
+                        : $"Saved globally for all folders ({MaskApiKey(_aiSettings.ApiKey)}). Leave blank above to keep it.",
+                    Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                        string.IsNullOrEmpty(_aiSettings.ApiKey)
+                            ? Windows.UI.Color.FromArgb(255, 160, 160, 160)
+                            : Windows.UI.Color.FromArgb(255, 78, 201, 176))
+                };
+                var clearKeyBox = new CheckBox { Content = "Remove the saved API key" };
+                var editModeCombo = new ComboBox
+                {
+                    Header = "Agent edit mode (switch anytime in the chatbox)",
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    ItemsSource = new[]
+                    {
+                        "Review \u2014 Ask before applying file edits",
+                        "Auto \u00B7 Turbo \u2014 Apply file edits automatically (no permission needed)"
+                    },
+                    SelectedIndex = _aiSettings.EditMode == AiEditMode.Auto ? 1 : 0
+                };
+
+                var testConnectionButton = new Button { Content = "Test Connection" };
+                var testStatusLabel = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 12,
                     Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                         Windows.UI.Color.FromArgb(255, 160, 160, 160))
                 };
-                var clearKeyBox = new CheckBox { Content = "Remove the saved API key" };
+                testConnectionButton.Click += async (_, _) =>
+                {
+                    var keyForTest = clearKeyBox.IsChecked == true
+                        ? string.Empty
+                        : string.IsNullOrWhiteSpace(apiKeyBox.Password)
+                            ? _aiSettings.ApiKey
+                            : apiKeyBox.Password.Trim();
+                    var candidateSettings = _aiSettings with
+                    {
+                        BaseUrl = baseUrlBox.Text.Trim(),
+                        Model = modelBox.Text.Trim(),
+                        EmbeddingModel = embeddingModelBox.Text.Trim(),
+                        ApiKey = keyForTest,
+                        EditMode = editModeCombo.SelectedIndex == 1 ? AiEditMode.Auto : AiEditMode.Review
+                    };
+
+                    testConnectionButton.IsEnabled = false;
+                    testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                        Windows.UI.Color.FromArgb(255, 156, 220, 254));
+                    testStatusLabel.Text = "Testing endpoint...";
+                    try
+                    {
+                        var (reply, elapsedMs) = await _nvidiaClient.TestConnectionAsync(
+                            candidateSettings,
+                            CancellationToken.None);
+                        await _aiSettingsStore.SaveAsync(candidateSettings, clearApiKey: false);
+                        _aiSettings = candidateSettings;
+                        if (!string.IsNullOrEmpty(_aiSettings.ApiKey))
+                        {
+                            savedKeyLabel.Text = $"Saved globally for all folders ({MaskApiKey(_aiSettings.ApiKey)}). Leave blank above to keep it.";
+                            savedKeyLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                                Windows.UI.Color.FromArgb(255, 78, 201, 176));
+                        }
+                        UpdateEditModeUi();
+                        UpdateModelStatusText();
+                        UpdateAiEmptyState();
+
+                        testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                            Windows.UI.Color.FromArgb(255, 78, 201, 176));
+                        var preview = reply.Length > 120 ? reply[..120] + "..." : reply;
+                        testStatusLabel.Text = $"Connected ({elapsedMs} ms) & saved globally: {preview}";
+                    }
+                    catch (Exception ex)
+                    {
+                        testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                            Windows.UI.Color.FromArgb(255, 244, 135, 113));
+                        testStatusLabel.Text = $"Connection failed: {ex.Message}";
+                    }
+                    finally
+                    {
+                        testConnectionButton.IsEnabled = true;
+                    }
+                };
 
                 var supabaseUrlBox = new TextBox
                 {
@@ -389,10 +584,19 @@ public sealed partial class MainWindow : Window
                     {
                         baseUrlBox,
                         modelBox,
+                        presetGrid,
                         embeddingModelBox,
                         apiKeyBox,
                         savedKeyLabel,
                         clearKeyBox,
+                        editModeCombo,
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 8,
+                            Children = { testConnectionButton }
+                        },
+                        testStatusLabel,
                         new Border { Height = 1, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 60, 60, 60)), Margin = new Thickness(0, 4, 0, 4) },
                         new TextBlock { Text = "Supabase Cloud Memory Sync (pgvector + RLS)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
                         supabaseUrlBox,
@@ -421,7 +625,10 @@ public sealed partial class MainWindow : Window
                     Content = new ScrollViewer
                     {
                         MaxHeight = 520,
+                        HorizontalScrollMode = ScrollMode.Disabled,
+                        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                        Padding = new Thickness(0, 0, 14, 0),
                         Content = contentPanel
                     }
                 };
@@ -466,13 +673,16 @@ public sealed partial class MainWindow : Window
                     SupabasePublishableKey = string.IsNullOrWhiteSpace(supabaseKeyBox.Text)
                         ? AiProviderSettings.DefaultSupabasePublishableKey
                         : supabaseKeyBox.Text.Trim(),
-                    SupabaseUserEmail = supabaseEmailBox.Text.Trim()
+                    SupabaseUserEmail = supabaseEmailBox.Text.Trim(),
+                    EditMode = editModeCombo.SelectedIndex == 1 ? AiEditMode.Auto : AiEditMode.Review
                 };
                 try
                 {
                     await _aiSettingsStore.SaveAsync(updatedSettings, clearKey);
                     _aiSettings = updatedSettings;
+                    UpdateEditModeUi();
                     UpdateModelStatusText();
+                    UpdateAiEmptyState();
                     SetStatus("AI provider and memory settings saved.");
                 }
                 catch (Exception exception)
@@ -534,8 +744,8 @@ public sealed partial class MainWindow : Window
                 var statusBanner = new TextBlock
                 {
                     Text = _aiSettings.HasSupabaseSession
-                        ? $"Workspace: {workspaceName} ({workspaceKey}) Â· Cloud sync connected"
-                        : $"Workspace: {workspaceName} ({workspaceKey}) Â· Local SQLite",
+                        ? $"Workspace: {workspaceName} ({workspaceKey}) \u00B7 Cloud sync connected"
+                        : $"Workspace: {workspaceName} ({workspaceKey}) \u00B7 Local SQLite",
                     TextWrapping = TextWrapping.Wrap,
                     FontSize = 11,
                     Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
@@ -565,7 +775,7 @@ public sealed partial class MainWindow : Window
                     Spacing = 8,
                     Children =
                     {
-                        new TextBlock { Text = "Layer 1 Â· Working Memory (single-session context, open tabs, terminal, rolling summary)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap },
+                        new TextBlock { Text = "Layer 1 \u00B7 Working Memory (single-session context, open tabs, terminal, rolling summary)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap },
                         workingStatsText,
                         new TextBlock { Text = "Rolling compaction summary:" },
                         workingSummaryBox,
@@ -597,7 +807,7 @@ public sealed partial class MainWindow : Window
                     Visibility = Visibility.Collapsed,
                     Children =
                     {
-                        new TextBlock { Text = "Layer 2 Â· Project Rules (permanent per repo)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
+                        new TextBlock { Text = "Layer 2 \u00B7 Project Rules (permanent per repo)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
                         detectedRulesText,
                         openAgentsBtn,
                         memoryBox
@@ -641,7 +851,7 @@ public sealed partial class MainWindow : Window
                     Visibility = Visibility.Collapsed,
                     Children =
                     {
-                        new TextBlock { Text = "Layer 3 Â· Semantic Memory (cross-session hybrid search)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
+                        new TextBlock { Text = "Layer 3 \u00B7 Semantic Memory (cross-session hybrid search)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
                         new StackPanel
                         {
                             Orientation = Orientation.Horizontal,
@@ -671,7 +881,7 @@ public sealed partial class MainWindow : Window
                     Visibility = Visibility.Collapsed,
                     Children =
                     {
-                        new TextBlock { Text = "Layer 4 Â· Episodic Traces & Task Checkpoints", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
+                        new TextBlock { Text = "Layer 4 \u00B7 Episodic Traces & Task Checkpoints", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
                         new Border
                         {
                             BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 65, 65, 65)),
@@ -696,7 +906,7 @@ public sealed partial class MainWindow : Window
                     var usage = await _aiMemoryStore.GetUsageAsync(conversationId);
                     var summary = await _aiMemoryStore.GetConversationSummaryAsync(conversationId);
                     var activeTab = TabList.SelectedItem as EditorTab;
-                    workingStatsText.Text = $"Messages: {count} Â· Tokens: in {usage.Prompt:N0} / out {usage.Completion:N0} Â· Open tabs: {_tabs.Count}" +
+                    workingStatsText.Text = $"Messages: {count} \u00B7 Tokens: in {usage.Prompt:N0} / out {usage.Completion:N0} \u00B7 Open tabs: {_tabs.Count}" +
                                             (activeTab is not null ? $" (active: {activeTab.Name})" : string.Empty);
                     workingSummaryBox.Text = summary is null || string.IsNullOrWhiteSpace(summary.Summary)
                         ? "(No compaction summary yet. Older turns compact automatically once history grows past 32 messages or 120 KB.)"
@@ -725,7 +935,7 @@ public sealed partial class MainWindow : Window
                     {
                         var scopeLabel = item.WorkspaceKey == "global" ? "global" : "workspace";
                         var syncLabel = item.DirtySync ? "local/pending sync" : "synced";
-                        var modelLabel = string.IsNullOrWhiteSpace(item.SourceModel) ? "" : $" Â· {item.SourceModel}";
+                        var modelLabel = string.IsNullOrWhiteSpace(item.SourceModel) ? "" : $" \u00B7 {item.SourceModel}";
                         var deleteBtn = new Button { Content = "Delete" };
                         var capturedId = item.ClientId;
                         deleteBtn.Click += async (_, _) =>
@@ -763,7 +973,7 @@ public sealed partial class MainWindow : Window
                                 {
                                     new TextBlock
                                     {
-                                        Text = $"[{item.Category} Â· {scopeLabel}{modelLabel} Â· {syncLabel}] {item.Title}",
+                                        Text = $"[{item.Category} \u00B7 {scopeLabel}{modelLabel} \u00B7 {syncLabel}] {item.Title}",
                                         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                                         TextWrapping = TextWrapping.Wrap
                                     },
@@ -804,7 +1014,7 @@ public sealed partial class MainWindow : Window
                     foreach (var trace in traces)
                     {
                         var details = $"[{trace.EventType} @ {trace.CreatedUtc:yyyy-MM-dd HH:mm}Z" +
-                                      (string.IsNullOrWhiteSpace(trace.SourceModel) ? "" : $" Â· {trace.SourceModel}") +
+                                      (string.IsNullOrWhiteSpace(trace.SourceModel) ? "" : $" \u00B7 {trace.SourceModel}") +
                                       $"] {trace.Summary}";
                         if (!string.IsNullOrWhiteSpace(trace.WhatFailed))
                         {
@@ -939,7 +1149,7 @@ public sealed partial class MainWindow : Window
                         await RefreshSemanticAsync();
                         await RefreshEpisodicAsync();
                         statusBanner.Text =
-                            $"Supabase sync complete Â· pushed ({sync.PushedSemantic} sem, {sync.PushedEpisodic} ep, {sync.PushedCheckpoints} cp) Â· pulled ({sync.PulledSemantic} sem, {sync.PulledEpisodic} ep, {sync.PulledCheckpoints} cp).";
+                            $"Supabase sync complete \u00B7 pushed ({sync.PushedSemantic} sem, {sync.PushedEpisodic} ep, {sync.PushedCheckpoints} cp) \u00B7 pulled ({sync.PulledSemantic} sem, {sync.PulledEpisodic} ep, {sync.PulledCheckpoints} cp).";
                         UpdateModelStatusText("SQLite + Supabase");
                     }
                     catch (Exception ex)
@@ -986,7 +1196,7 @@ public sealed partial class MainWindow : Window
                     Content = new StackPanel
                     {
                         Spacing = 10,
-                        MinWidth = 540,
+                        MinWidth = 460,
                         Children =
                         {
                             new StackPanel
@@ -998,7 +1208,10 @@ public sealed partial class MainWindow : Window
                             new ScrollViewer
                             {
                                 MaxHeight = 430,
+                                HorizontalScrollMode = ScrollMode.Disabled,
+                                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
                                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                                Padding = new Thickness(0, 0, 14, 0),
                                 Content = new StackPanel
                                 {
                                     Children = { workingPanel, rulesPanel, semanticPanel, episodicPanel }
@@ -1060,13 +1273,110 @@ public sealed partial class MainWindow : Window
                 await OpenFileAsync(agentsPath);
             }
 
+            private async void AiModeMenuItem_Click(object sender, RoutedEventArgs e)
+            {
+                var tag = (sender as FrameworkElement)?.Tag as string;
+                var targetMode = string.Equals(tag, "auto", StringComparison.OrdinalIgnoreCase)
+                    ? AiEditMode.Auto
+                    : AiEditMode.Review;
+                await SetAgentEditModeAsync(targetMode);
+            }
+
+            private async Task SetAgentEditModeAsync(AiEditMode mode)
+            {
+                _aiSettings = _aiSettings with { EditMode = mode };
+                UpdateEditModeUi();
+                if (_aiStorageReady)
+                {
+                    await PersistPreferencesSilentlyAsync();
+                }
+                SetStatus(mode == AiEditMode.Auto
+                    ? "Agent switched to Auto \u00B7 Turbo mode (edits apply directly without asking)."
+                    : "Agent switched to Review mode (asks before applying edits).");
+            }
+
+            private void UpdateEditModeUi()
+            {
+                var isAuto = _aiSettings.EditMode == AiEditMode.Auto;
+                AiModeReviewItem.IsChecked = !isAuto;
+                AiModeAutoItem.IsChecked = isAuto;
+                AiModeLabel.Text = isAuto ? "Auto \u00B7 Turbo" : "Review";
+                AiModeIcon.Glyph = isAuto ? "\uE945" : "\uEA18";
+                var accentColor = isAuto
+                    ? Windows.UI.Color.FromArgb(255, 78, 201, 176)
+                    : Windows.UI.Color.FromArgb(255, 156, 220, 254);
+                AiModeIcon.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(accentColor);
+                AiModeButton.BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                    isAuto
+                        ? Windows.UI.Color.FromArgb(255, 46, 125, 107)
+                        : Windows.UI.Color.FromArgb(255, 60, 60, 60));
+                UpdateAiEmptyState();
+            }
+
+            private void UpdateAiEmptyState()
+            {
+                AiEmptyStatePanel.Visibility = _aiMessages.Count == 0
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+
+                var hasNvidiaKey = !string.IsNullOrWhiteSpace(_aiSettings.ApiKey) ||
+                                   !(Uri.TryCreate(_aiSettings.BaseUrl, UriKind.Absolute, out var uri) &&
+                                     uri.Host.Equals("integrate.api.nvidia.com", StringComparison.OrdinalIgnoreCase));
+                AiConfigureKeyButton.Visibility = hasNvidiaKey ? Visibility.Collapsed : Visibility.Visible;
+
+                var modeNote = _aiSettings.EditMode == AiEditMode.Auto
+                    ? "Auto \u00B7 Turbo mode active (edits apply immediately)."
+                    : "Review mode active (confirm before applying edits).";
+                AiEmptyStateSubtitle.Text = hasNvidiaKey
+                    ? $"API key active globally across all folders. {modeNote} Press Enter to send (Shift+Enter for newline)."
+                    : "Add your NVIDIA API key in Settings once to use it globally across all folders.";
+            }
+
+            private async Task StartNewAgentChatAsync()
+            {
+                _aiTurnCts?.Cancel();
+                if (_aiStorageReady && !string.IsNullOrWhiteSpace(_conversationId))
+                {
+                    await _aiMemoryStore.ClearConversationMessagesAsync(_conversationId);
+                }
+                _aiMessages.Clear();
+                await RefreshAiUsageAsync();
+                UpdateAiEmptyState();
+                SetAgentVisible(true);
+                AiPromptBox.Focus(FocusState.Programmatic);
+                SetStatus("Started new agent chat.");
+            }
+
+            private async void AiPromptBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
+            {
+                if (e.Key != VirtualKey.Enter)
+                {
+                    return;
+                }
+
+                var shiftDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+                    .HasFlag(CoreVirtualKeyStates.Down);
+                if (!shiftDown)
+                {
+                    e.Handled = true;
+                    await SendAiPromptAsync();
+                }
+            }
+
             private async void AiSendButton_Click(object sender, RoutedEventArgs e)
             {
+                if (_aiBusy)
+                {
+                    _aiTurnCts?.Cancel();
+                    return;
+                }
                 await SendAiPromptAsync();
             }
 
             private async Task SendAiPromptAsync()
             {
+                await _aiInitialization;
+                await EnsureApiKeyLoadedAsync();
                 var workspacePath = _workspacePath;
                 var conversationId = _conversationId;
                 var prompt = AiPromptBox.Text.Trim();
@@ -1074,20 +1384,12 @@ public sealed partial class MainWindow : Window
                 {
                     return;
                 }
-                if (string.IsNullOrWhiteSpace(workspacePath) || string.IsNullOrWhiteSpace(conversationId))
-                {
-                    SetStatus("Open a workspace before sending an AI request.");
-                    return;
-                }
-                if (!_aiStorageReady)
-                {
-                    SetStatus("AI storage is unavailable.");
-                    return;
-                }
                 if (string.IsNullOrWhiteSpace(_aiSettings.ApiKey) &&
                     Uri.TryCreate(_aiSettings.BaseUrl, UriKind.Absolute, out var apiUri) &&
                     apiUri.Host.Equals("integrate.api.nvidia.com", StringComparison.OrdinalIgnoreCase))
                 {
+                    const string keyMsg = "No NVIDIA API key is saved yet. Click the Settings (\u2699) icon above to paste your API key and click Test Connection.";
+                    AddAiChatEntry("System", keyMsg);
                     SetStatus("Add your NVIDIA API key in AI Builder Settings.");
                     return;
                 }
@@ -1095,31 +1397,108 @@ public sealed partial class MainWindow : Window
                 AiPromptBox.Text = string.Empty;
                 AddAiChatEntry("You", prompt);
                 _aiBusy = true;
-                AiSendButton.IsEnabled = false;
+                _aiTurnCts?.Dispose();
+                _aiTurnCts = new CancellationTokenSource();
+                var ct = _aiTurnCts.Token;
+
+                AiSendButtonIcon.Glyph = "\uE71A";
+                ToolTipService.SetToolTip(AiSendButton, "Stop");
+
                 try
                 {
-                    var workingContext = BuildWorkingMemoryContext(workspacePath);
-                    var progress = new Progress<string>(status => AiUsageText.Text = status);
-                    var result = await _aiAgent.SendAsync(
-                        _aiSettings,
-                        workspacePath,
-                        conversationId,
-                        _projectMemory,
-                        prompt,
-                        workingContext,
-                        progress,
-                        CancellationToken.None);
-                    foreach (var response in result.AssistantMessages)
+                    if (!string.IsNullOrWhiteSpace(workspacePath) &&
+                        !string.IsNullOrWhiteSpace(conversationId) &&
+                        _aiStorageReady)
                     {
-                        AddAiChatEntry("AIIDE", response);
+                        var workingContext = BuildWorkingMemoryContext(workspacePath);
+                        var dirtyPaths = _tabs
+                            .Where(t => t.IsDirty)
+                            .Select(t => Path.GetFullPath(t.Path))
+                            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var progress = new Progress<string>(status => AiUsageText.Text = status);
+                        var result = await _aiAgent.SendAsync(
+                            _aiSettings,
+                            workspacePath,
+                            conversationId,
+                            _projectMemory,
+                            prompt,
+                            workingContext,
+                            progress,
+                            ct,
+                            dirtyPaths);
+                        foreach (var response in result.AssistantMessages)
+                        {
+                            AddAiChatEntry("AIIDE", response);
+                        }
+
+                        if (result.AutoAppliedEdits.Count > 0)
+                        {
+                            RefreshWorkspaceTree();
+                            var updatedAnyOpenTab = false;
+                            foreach (var edit in result.AutoAppliedEdits)
+                            {
+                                var openTab = _tabs.FirstOrDefault(tab =>
+                                    string.Equals(tab.Path, edit.FullPath, StringComparison.OrdinalIgnoreCase));
+                                if (openTab is not null && !openTab.IsDirty && File.Exists(edit.FullPath))
+                                {
+                                    var content = await File.ReadAllTextAsync(edit.FullPath);
+                                    openTab.Content = content;
+                                    openTab.IsDirty = false;
+                                    PostEditorMessage(new { type = "replace", path = openTab.Path, content });
+                                    updatedAnyOpenTab = true;
+                                }
+
+                                await RecordEpisodicTraceAsync(
+                                    workspacePath,
+                                    "edit_auto_applied",
+                                    $"Auto-applied AI edit to {edit.RelativePath}: {edit.Summary}",
+                                    whatFailed: null,
+                                    whatFixedIt: null,
+                                    relatedFiles: [edit.RelativePath]);
+                            }
+
+                            if (!updatedAnyOpenTab && (_tabs.Count == 0 || !result.AutoAppliedEdits.Any(e =>
+                                    _tabs.Any(t => string.Equals(t.Path, e.FullPath, StringComparison.OrdinalIgnoreCase)))))
+                            {
+                                var lastEdit = result.AutoAppliedEdits[^1];
+                                if (File.Exists(lastEdit.FullPath))
+                                {
+                                    await OpenFileAsync(lastEdit.FullPath);
+                                }
+                            }
+                            SetStatus($"Auto-applied {result.AutoAppliedEdits.Count} file edit(s).");
+                        }
+
+                        UpdatePendingEditUi(result.PendingEdit);
+                        if (result.PendingEdit is not null)
+                        {
+                            await _aiMemoryStore.SavePendingEditAsync(workspacePath, result.PendingEdit);
+                        }
+                        await RefreshAiUsageAsync();
+                        UpdateModelStatusText();
                     }
-                    UpdatePendingEditUi(result.PendingEdit);
-                    if (result.PendingEdit is not null)
+                    else
                     {
-                        await _aiMemoryStore.SavePendingEditAsync(workspacePath, result.PendingEdit);
+                        // Standalone chat mode when no workspace folder is open yet
+                        AiUsageText.Text = "Thinking...";
+                        var standaloneMessages = BuildStandaloneChatMessages();
+                        var completion = await _nvidiaClient.CompleteAsync(
+                            _aiSettings,
+                            standaloneMessages,
+                            includeTools: false,
+                            ct);
+                        var reply = string.IsNullOrWhiteSpace(completion.Content)
+                            ? "The model returned no text. Check the endpoint/model settings and try again."
+                            : completion.Content;
+                        AddAiChatEntry("AIIDE", reply);
+                        AiUsageText.Text = $"Tokens \u00B7 in {completion.PromptTokens:N0} \u00B7 out {completion.CompletionTokens:N0}";
+                        UpdateModelStatusText();
                     }
-                    await RefreshAiUsageAsync();
-                    UpdateModelStatusText();
+                }
+                catch (OperationCanceledException)
+                {
+                    AddAiChatEntry("System", "Request cancelled.");
+                    AiUsageText.Text = "Cancelled";
                 }
                 catch (Exception exception)
                 {
@@ -1129,8 +1508,35 @@ public sealed partial class MainWindow : Window
                 finally
                 {
                     _aiBusy = false;
-                    AiSendButton.IsEnabled = true;
+                    AiSendButtonIcon.Glyph = "\uE724";
+                    ToolTipService.SetToolTip(AiSendButton, "Send (Enter)");
                 }
+            }
+
+            private IReadOnlyList<AiMessage> BuildStandaloneChatMessages()
+            {
+                var systemPrompt = "You are AIIDE, a concise coding assistant. No workspace folder is currently open, so answer directly without invoking workspace file tools.";
+                if (TabList.SelectedItem is EditorTab activeTab)
+                {
+                    var preview = activeTab.Content.Length > 6000
+                        ? activeTab.Content[..6000] + "\n... [truncated]"
+                        : activeTab.Content;
+                    systemPrompt += $"\n\nCurrently open file ({activeTab.Name}):\n```\n{preview}\n```";
+                }
+
+                var list = new List<AiMessage> { new("system", systemPrompt) };
+                foreach (var entry in _aiMessages.TakeLast(20))
+                {
+                    if (entry.RoleLabel == "You")
+                    {
+                        list.Add(new AiMessage("user", entry.Content));
+                    }
+                    else if (entry.RoleLabel == "AIIDE" && !entry.Content.StartsWith("Request failed:", StringComparison.Ordinal))
+                    {
+                        list.Add(new AiMessage("assistant", entry.Content));
+                    }
+                }
+                return list;
             }
 
             private void AddAiChatEntry(string role, string content)
@@ -1178,18 +1584,18 @@ public sealed partial class MainWindow : Window
             {
                 if (_conversationId is null)
                 {
-                    AiUsageText.Text = "Open a folder to start";
+                    AiUsageText.Text = "Ready";
                     return;
                 }
                 var usage = await _aiMemoryStore.GetUsageAsync(_conversationId);
-                var usageText = $"Tokens Â· in {usage.Prompt:N0} Â· out {usage.Completion:N0}";
+                var usageText = $"Tokens \u00B7 in {usage.Prompt:N0} \u00B7 out {usage.Completion:N0}";
                 if (!string.IsNullOrWhiteSpace(_workspacePath))
                 {
                     var (workspaceKey, _) = WorkspaceIdentity.Compute(_workspacePath);
                     var activeCheckpoint = await _aiMemoryStore.GetActiveCheckpointAsync(workspaceKey);
                     if (activeCheckpoint is not null)
                     {
-                        usageText += $" Â· Checkpoint: {activeCheckpoint.TaskTitle}";
+                        usageText += $" \u00B7 Checkpoint: {activeCheckpoint.TaskTitle}";
                     }
                 }
                 AiUsageText.Text = usageText;
@@ -1244,7 +1650,7 @@ public sealed partial class MainWindow : Window
                 };
                 var dialog = new ContentDialog
                 {
-                    Title = $"Review change Â· {edit.RelativePath}",
+                    Title = $"Review change \u00B7 {edit.RelativePath}",
                     PrimaryButtonText = "Apply",
                     CloseButtonText = "Keep Pending",
                     DefaultButton = ContentDialogButton.Close,

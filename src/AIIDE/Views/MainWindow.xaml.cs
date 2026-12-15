@@ -31,6 +31,9 @@ public sealed partial class MainWindow : Window
     private bool _aiStorageReady;
     private bool _aiBusy;
     private bool _editorReady;
+    private bool _inlineCreateIsDirectory;
+    private string? _inlineCreateTargetDir;
+    private bool _inlineCreateCommitting;
     private AiProviderSettings _aiSettings = AiProviderSettings.Default;
 
     public ObservableCollection<EditorTab> Tabs => _tabs;
@@ -109,14 +112,46 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (string.Equals(_workspacePath, folder.Path, StringComparison.OrdinalIgnoreCase))
+        await OpenWorkspaceFolderAsync(folder.Path);
+    }
+
+    public async Task<bool> OpenWorkspaceFolderAsync(
+        string folderPath,
+        bool promptOnUnsaved = true,
+        bool persistWorkspace = true,
+        bool isStartupRestore = false)
+    {
+        if (_aiBusy)
         {
-            return;
+            SetStatus("Wait for the current AI request to finish before switching workspaces.");
+            return false;
+        }
+
+        string fullPath;
+        try
+        {
+            fullPath = Path.GetFullPath(folderPath.Trim());
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (!Directory.Exists(fullPath))
+        {
+            await RemoveStaleRecentWorkspaceAsync(fullPath);
+            SetStatus($"Folder no longer exists: {fullPath}");
+            return false;
+        }
+
+        if (string.Equals(_workspacePath, fullPath, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
         }
 
         var hasDirtyTabs = _tabs.Any(tab => tab.IsDirty);
         var hasPendingAiEdit = _aiAgent.PendingEdit is not null;
-        if (hasDirtyTabs || hasPendingAiEdit)
+        if (promptOnUnsaved && (hasDirtyTabs || hasPendingAiEdit))
         {
             var dialog = new ContentDialog
             {
@@ -129,7 +164,7 @@ public sealed partial class MainWindow : Window
             };
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
             {
-                return;
+                return false;
             }
         }
 
@@ -147,20 +182,37 @@ public sealed partial class MainWindow : Window
                 {
                     PendingEditPanel.Visibility = Visibility.Visible;
                     SetStatus($"Could not discard the saved AI proposal: {exception.Message}");
-                    return;
+                    return false;
                 }
             }
             _aiAgent.DiscardPendingEdit(pendingEdit);
         }
 
-        _workspacePath = folder.Path;
-        WorkspaceLabel.Text = folder.Name.ToUpperInvariant();
-        CommandCenterText.Text = folder.Name;
+        foreach (var tab in _tabs)
+        {
+            if (_editorReady)
+            {
+                PostEditorMessage(new { type = "close", path = tab.Path });
+            }
+        }
+
+        _workspacePath = fullPath;
+        var folderName = Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+        if (string.IsNullOrEmpty(folderName))
+        {
+            folderName = fullPath;
+        }
+        WorkspaceLabel.Text = folderName.ToUpperInvariant();
+        CommandCenterText.Text = folderName;
         NewFileButton.IsEnabled = true;
+        NewFolderButton.IsEnabled = true;
+        InlineCreatePanel.Visibility = Visibility.Collapsed;
+        _forceWelcome = false;
         UpdateExplorerEmptyState();
         _tabs.Clear();
         _rootEntries.Clear();
         _visibleEntries.Clear();
+        UpdateWelcomeVisibility();
 
         try
         {
@@ -168,141 +220,513 @@ public sealed partial class MainWindow : Window
             RefreshVisibleEntries();
 
             SetStatus($"Opened {_workspacePath}");
-            CreateTerminalSession(workingDirectory: _workspacePath);
+            if (!_terminalWebReady)
+            {
+                _pendingTerminalDirectory = _workspacePath;
+            }
+            else if (isStartupRestore && _terminalSessions.Count == 1 && _terminalCounter == 1)
+            {
+                var initialId = _terminalSessions[0].Id;
+                KillTerminalSession(initialId);
+                CreateTerminalSession(workingDirectory: _workspacePath);
+            }
+            else
+            {
+                CreateTerminalSession(workingDirectory: _workspacePath);
+            }
+
+            var updatedRecents = BuildUpdatedRecentWorkspaces(_aiSettings.RecentWorkspaces, fullPath);
+            _aiSettings = _aiSettings with
+            {
+                LastWorkspacePath = fullPath,
+                RecentWorkspaces = updatedRecents
+            };
+            UpdateRecentWorkspacesUi();
+            if (persistWorkspace && _aiStorageReady)
+            {
+                await _aiSettingsStore.SavePreferencesOnlyAsync(_aiSettings);
+            }
+
             await LoadProjectAiAsync(_workspacePath);
+            return true;
         }
         catch (Exception exception)
         {
             SetStatus($"Could not read folder: {exception.Message}");
+            return false;
         }
     }
 
-    private async void NewFileButton_Click(object sender, RoutedEventArgs e)
+    private async Task CloseWorkspaceFolderAsync()
+    {
+        if (_aiBusy)
+        {
+            SetStatus("Wait for the current AI request to finish before closing the folder.");
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(_workspacePath))
+        {
+            return;
+        }
+
+        var hasDirtyTabs = _tabs.Any(tab => tab.IsDirty);
+        var hasPendingAiEdit = _aiAgent.PendingEdit is not null;
+        if (hasDirtyTabs || hasPendingAiEdit)
+        {
+            var dialog = new ContentDialog
+            {
+                Title = "Discard unsaved changes?",
+                Content = "Closing the folder will close dirty editor tabs and discard any pending AI edit.",
+                PrimaryButtonText = "Discard",
+                CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = RootGrid.XamlRoot
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+            {
+                return;
+            }
+        }
+
+        if (_aiAgent.PendingEdit is { } pendingEdit)
+        {
+            PendingEditPanel.Visibility = Visibility.Collapsed;
+            if (_aiStorageReady)
+            {
+                try
+                {
+                    await _aiMemoryStore.DeletePendingEditAsync(_workspacePath);
+                }
+                catch
+                {
+                    // Best effort cleanup on explicit folder close.
+                }
+            }
+            _aiAgent.DiscardPendingEdit(pendingEdit);
+        }
+
+        foreach (var tab in _tabs)
+        {
+            if (_editorReady)
+            {
+                PostEditorMessage(new { type = "close", path = tab.Path });
+            }
+        }
+
+        _workspacePath = null;
+        _conversationId = null;
+        _projectMemory = string.Empty;
+        _tabs.Clear();
+        _rootEntries.Clear();
+        _visibleEntries.Clear();
+        _aiMessages.Clear();
+        WorkspaceLabel.Text = "NO FOLDER OPENED";
+        CommandCenterText.Text = "AIIDE";
+        NewFileButton.IsEnabled = false;
+        NewFolderButton.IsEnabled = false;
+        InlineCreatePanel.Visibility = Visibility.Collapsed;
+        MenuSave.IsEnabled = false;
+        UpdateExplorerEmptyState();
+        UpdateEditorStatus(null);
+        UpdateWelcomeVisibility();
+        UpdateAiEmptyState();
+        AiUsageText.Text = "Ready";
+
+        _aiSettings = _aiSettings with { LastWorkspacePath = string.Empty };
+        if (_aiStorageReady)
+        {
+            await PersistPreferencesSilentlyAsync();
+        }
+        SetStatus("Closed folder.");
+    }
+
+    private static string[] BuildUpdatedRecentWorkspaces(IReadOnlyList<string>? existing, string folderPath)
+    {
+        var list = new List<string>(8) { folderPath };
+        if (existing is not null)
+        {
+            foreach (var item in existing)
+            {
+                if (!string.IsNullOrWhiteSpace(item) &&
+                    !string.Equals(item, folderPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    list.Add(item);
+                    if (list.Count >= 8)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        return [.. list];
+    }
+
+    private async Task RemoveStaleRecentWorkspaceAsync(string missingPath)
+    {
+        var existing = _aiSettings.RecentWorkspaces;
+        var filtered = existing is null
+            ? []
+            : existing
+                .Where(p => !string.Equals(p, missingPath, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+        var updatedLast = string.Equals(_aiSettings.LastWorkspacePath, missingPath, StringComparison.OrdinalIgnoreCase)
+            ? string.Empty
+            : _aiSettings.LastWorkspacePath;
+
+        _aiSettings = _aiSettings with
+        {
+            LastWorkspacePath = updatedLast,
+            RecentWorkspaces = filtered
+        };
+        UpdateRecentWorkspacesUi();
+        if (_aiStorageReady)
+        {
+            await PersistPreferencesSilentlyAsync();
+        }
+    }
+
+    private void UpdateRecentWorkspacesUi()
+    {
+        var recents = (_aiSettings.RecentWorkspaces ?? [])
+            .Where(Directory.Exists)
+            .ToArray();
+
+        // Populate WelcomePage Recent list (preserve WelcomeNoRecentText)
+        for (var i = WelcomeRecentList.Children.Count - 1; i >= 0; i--)
+        {
+            if (!ReferenceEquals(WelcomeRecentList.Children[i], WelcomeNoRecentText))
+            {
+                WelcomeRecentList.Children.RemoveAt(i);
+            }
+        }
+
+        if (recents.Length == 0)
+        {
+            WelcomeNoRecentText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            WelcomeNoRecentText.Visibility = Visibility.Collapsed;
+            foreach (var path in recents.Take(6))
+            {
+                var name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (string.IsNullOrEmpty(name))
+                {
+                    name = path;
+                }
+                var labelPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                labelPanel.Children.Add(new TextBlock
+                {
+                    Text = name,
+                    Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 55, 148, 255))
+                });
+                labelPanel.Children.Add(new TextBlock
+                {
+                    Text = path,
+                    FontSize = 11,
+                    Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 134, 134, 134)),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                });
+
+                var link = new HyperlinkButton
+                {
+                    Padding = new Thickness(0),
+                    Content = labelPanel
+                };
+                var capturedPath = path;
+                link.Click += async (_, _) => await OpenWorkspaceFolderAsync(capturedPath);
+                WelcomeRecentList.Children.Add(link);
+            }
+        }
+
+        // Populate File -> Open Recent menu
+        MenuOpenRecent.Items.Clear();
+        if (recents.Length == 0)
+        {
+            MenuOpenRecent.Items.Add(new MenuFlyoutItem { Text = "No recent items", IsEnabled = false });
+        }
+        else
+        {
+            foreach (var path in recents)
+            {
+                var item = new MenuFlyoutItem { Text = path };
+                var capturedPath = path;
+                item.Click += async (_, _) => await OpenWorkspaceFolderAsync(capturedPath);
+                MenuOpenRecent.Items.Add(item);
+            }
+            MenuOpenRecent.Items.Add(new MenuFlyoutSeparator());
+            var clearItem = new MenuFlyoutItem { Text = "Clear Recently Opened" };
+            clearItem.Click += async (_, _) =>
+            {
+                _aiSettings = _aiSettings with { RecentWorkspaces = [] };
+                UpdateRecentWorkspacesUi();
+                if (_aiStorageReady)
+                {
+                    await PersistPreferencesSilentlyAsync();
+                }
+            };
+            MenuOpenRecent.Items.Add(clearItem);
+        }
+        MenuOpenRecent.Items.Add(new MenuFlyoutSeparator());
+        var moreItem = new MenuFlyoutItem { Text = "More...", Tag = "file.openRecent" };
+        moreItem.Click += MenuCommand_Click;
+        MenuOpenRecent.Items.Add(moreItem);
+    }
+
+    private void NewFileButton_Click(object sender, RoutedEventArgs e)
+    {
+        BeginInlineExplorerCreate(isDirectory: false);
+    }
+
+    private void BeginInlineExplorerCreate(bool isDirectory)
     {
         var workspacePath = _workspacePath;
         if (string.IsNullOrWhiteSpace(workspacePath))
         {
-            SetStatus("Open a folder before creating a file.");
+            SetStatus("Open a folder before creating files or folders.");
             return;
         }
 
-        var fileNameBox = new TextBox { PlaceholderText = "Example: Main.java" };
-        var iconPreview = new TextBlock
+        ShowSideBarView("explorer");
+
+        var targetDir = workspacePath;
+        if (FileList.SelectedItem is ExplorerEntry selected)
         {
-            FontSize = 20,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        var languagePreview = new TextBlock
-        {
-            VerticalAlignment = VerticalAlignment.Center,
-            Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
-                Windows.UI.Color.FromArgb(255, 190, 190, 190))
-        };
-        var validationMessage = new TextBlock
-        {
-            Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
-                Windows.UI.Color.FromArgb(255, 244, 135, 113)),
-            TextWrapping = TextWrapping.Wrap
-        };
-        var dialog = new ContentDialog
-        {
-            Title = "New File",
-            PrimaryButtonText = "Create",
-            CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary,
-            IsPrimaryButtonEnabled = false,
-            XamlRoot = RootGrid.XamlRoot,
-            Content = new StackPanel
+            if (selected.IsDirectory)
             {
-                Spacing = 12,
-                Children =
+                targetDir = selected.Path;
+                if (!selected.IsExpanded)
                 {
-                    new TextBlock { Text = "Enter a file name. The language and icon update from its extension." },
-                    fileNameBox,
-                    new StackPanel
+                    selected.IsExpanded = true;
+                    if (selected.Children is null)
                     {
-                        Orientation = Orientation.Horizontal,
-                        Spacing = 10,
-                        Children = { iconPreview, languagePreview }
-                    },
-                    validationMessage
+                        try
+                        {
+                            selected.Children = ReadDirectoryEntries(selected.Path, selected.Depth + 1);
+                        }
+                        catch
+                        {
+                            selected.IsExpanded = false;
+                        }
+                    }
+                    RefreshVisibleEntries();
                 }
             }
-        };
-
-        void UpdatePreview()
-        {
-            var fileName = fileNameBox.Text.Trim();
-            var language = FileLanguageCatalog.Detect(fileName);
-            iconPreview.Text = language.Badge;
-            iconPreview.Foreground = language.IconBrush;
-            languagePreview.Text = language.Name;
-            dialog.IsPrimaryButtonEnabled =
-                TryValidateNewFileName(fileName, workspacePath, out var error);
-            validationMessage.Text = error;
+            else
+            {
+                targetDir = Path.GetDirectoryName(selected.Path) ?? workspacePath;
+            }
         }
 
-        fileNameBox.TextChanged += (_, _) => UpdatePreview();
-        UpdatePreview();
+        _inlineCreateIsDirectory = isDirectory;
+        _inlineCreateTargetDir = targetDir;
 
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary)
+        var relParent = Path.GetRelativePath(workspacePath, targetDir).Replace('\\', '/');
+        var parentDisplay = relParent == "." ? "/" : $"/{relParent}/";
+        InlineCreateParentText.Text = isDirectory
+            ? $"New folder in {parentDisplay}"
+            : $"New file in {parentDisplay}";
+        InlineCreateBox.PlaceholderText = isDirectory
+            ? "folder-name (Enter to create, Esc to cancel)"
+            : "filename.ext or sub/file.ext (Enter to create)";
+
+        InlineCreateErrorBorder.Visibility = Visibility.Collapsed;
+        InlineCreateErrorText.Text = string.Empty;
+        InlineCreateBox.Text = string.Empty;
+        UpdateInlineCreateBadge(string.Empty);
+        InlineCreatePanel.Visibility = Visibility.Visible;
+
+        DispatcherQueue.TryEnqueue(() =>
         {
+            InlineCreateBox.Focus(FocusState.Programmatic);
+        });
+    }
+
+    private void UpdateInlineCreateBadge(string input)
+    {
+        if (_inlineCreateIsDirectory)
+        {
+            InlineCreateBadge.Text = "DIR";
+            InlineCreateBadge.Foreground = FileLanguageCatalog.Folder.IconBrush;
             return;
         }
 
-        var name = fileNameBox.Text.Trim();
-        var path = Path.Combine(workspacePath, name);
-        try
-        {
-            using (File.Create(path))
-            {
-            }
+        var trimmed = input.Trim();
+        var fileName = Path.GetFileName(trimmed.Replace('/', Path.DirectorySeparatorChar));
+        var language = FileLanguageCatalog.Detect(fileName);
+        InlineCreateBadge.Text = language.Badge;
+        InlineCreateBadge.Foreground = language.IconBrush;
+    }
 
-            _rootEntries.Add(new ExplorerEntry(path, name, false, 0));
-            _rootEntries.Sort(CompareExplorerEntries);
-            RefreshVisibleEntries();
-            _aiAgent.InvalidateWorkspaceIndex();
-            await OpenFileAsync(path);
-        }
-        catch (Exception exception)
+    private void InlineCreateBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        UpdateInlineCreateBadge(InlineCreateBox.Text);
+        if (InlineCreateErrorBorder.Visibility == Visibility.Visible &&
+            !string.IsNullOrWhiteSpace(_workspacePath) &&
+            !string.IsNullOrWhiteSpace(_inlineCreateTargetDir))
         {
-            SetStatus($"Could not create file: {exception.Message}");
+            if (TryValidateInlineRelativePath(
+                    InlineCreateBox.Text,
+                    _inlineCreateTargetDir,
+                    _workspacePath,
+                    _inlineCreateIsDirectory,
+                    out _,
+                    out var error))
+            {
+                InlineCreateErrorBorder.Visibility = Visibility.Collapsed;
+                InlineCreateErrorText.Text = string.Empty;
+            }
+            else
+            {
+                InlineCreateErrorText.Text = error;
+            }
         }
     }
 
-    private static bool TryValidateNewFileName(string name, string? workspacePath, out string error)
+    private async void InlineCreateBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(name))
+        if (e.Key == Windows.System.VirtualKey.Enter)
         {
-            error = "Enter a file name.";
-            return false;
+            e.Handled = true;
+            await CommitInlineExplorerCreateAsync();
+        }
+        else if (e.Key == Windows.System.VirtualKey.Escape)
+        {
+            e.Handled = true;
+            HideInlineCreatePanel();
+        }
+    }
+
+    private void InlineCreateBox_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (!_inlineCreateCommitting && string.IsNullOrWhiteSpace(InlineCreateBox.Text))
+        {
+            HideInlineCreatePanel();
+        }
+    }
+
+    private void HideInlineCreatePanel()
+    {
+        InlineCreatePanel.Visibility = Visibility.Collapsed;
+        InlineCreateErrorBorder.Visibility = Visibility.Collapsed;
+        InlineCreateErrorText.Text = string.Empty;
+        InlineCreateBox.Text = string.Empty;
+    }
+
+    private async Task CommitInlineExplorerCreateAsync()
+    {
+        if (_inlineCreateCommitting ||
+            string.IsNullOrWhiteSpace(_workspacePath) ||
+            string.IsNullOrWhiteSpace(_inlineCreateTargetDir))
+        {
+            return;
         }
 
-        if (name is "." or ".." ||
-            name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
-            name.EndsWith(' ') ||
-            name.EndsWith('.'))
+        if (!TryValidateInlineRelativePath(
+                InlineCreateBox.Text,
+                _inlineCreateTargetDir,
+                _workspacePath,
+                _inlineCreateIsDirectory,
+                out var resolvedFullPath,
+                out var error))
         {
-            error = "Use a valid file name without folder paths.";
-            return false;
+            InlineCreateErrorText.Text = error;
+            InlineCreateErrorBorder.Visibility = Visibility.Visible;
+            InlineCreateBox.Focus(FocusState.Programmatic);
+            return;
         }
 
-        if (string.IsNullOrWhiteSpace(workspacePath))
+        _inlineCreateCommitting = true;
+        try
         {
-            error = "Open a folder first.";
-            return false;
+            if (_inlineCreateIsDirectory)
+            {
+                Directory.CreateDirectory(resolvedFullPath);
+            }
+            else
+            {
+                var parent = Path.GetDirectoryName(resolvedFullPath)!;
+                Directory.CreateDirectory(parent);
+                using (File.Create(resolvedFullPath))
+                {
+                }
+            }
+
+            HideInlineCreatePanel();
+            _aiAgent.InvalidateWorkspaceIndex();
+            ExpandAncestorsInTree(_workspacePath, resolvedFullPath);
+            RefreshWorkspaceTree();
+
+            var createdEntry = _visibleEntries.FirstOrDefault(entry =>
+                string.Equals(entry.Path, resolvedFullPath, StringComparison.OrdinalIgnoreCase));
+            if (createdEntry is not null)
+            {
+                FileList.SelectedItem = createdEntry;
+            }
+
+            if (_inlineCreateIsDirectory)
+            {
+                SetStatus($"Created folder {Path.GetRelativePath(_workspacePath, resolvedFullPath).Replace('\\', '/')}");
+            }
+            else
+            {
+                await OpenFileAsync(resolvedFullPath);
+            }
+        }
+        catch (Exception exception)
+        {
+            InlineCreateErrorText.Text = $"Could not create: {exception.Message}";
+            InlineCreateErrorBorder.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            _inlineCreateCommitting = false;
+        }
+    }
+
+    private void ExpandAncestorsInTree(string workspaceRoot, string targetFullPath)
+    {
+        var relative = Path.GetRelativePath(workspaceRoot, targetFullPath);
+        var parts = relative.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length <= 1)
+        {
+            return;
         }
 
-        var path = Path.Combine(workspacePath, name);
-        if (File.Exists(path) || Directory.Exists(path))
+        var currentList = _rootEntries;
+        var currentPath = workspaceRoot;
+        for (var i = 0; i < parts.Length - 1; i++)
         {
-            error = "A file or folder with that name already exists.";
-            return false;
+            currentPath = Path.Combine(currentPath, parts[i]);
+            var match = currentList.FirstOrDefault(e =>
+                e.IsDirectory && string.Equals(e.Path, currentPath, StringComparison.OrdinalIgnoreCase));
+            if (match is null)
+            {
+                break;
+            }
+            match.IsExpanded = true;
+            match.Children ??= ReadDirectoryEntries(match.Path, match.Depth + 1);
+            currentList = match.Children;
         }
+        RefreshVisibleEntries();
+    }
 
-        error = string.Empty;
-        return true;
+    public static bool TryValidateInlineRelativePath(
+        string rawInput,
+        string targetDir,
+        string workspaceRoot,
+        bool isDirectory,
+        out string resolvedFullPath,
+        out string error)
+    {
+        return WorkspaceTools.TryValidateInlineRelativePath(
+            rawInput,
+            targetDir,
+            workspaceRoot,
+            isDirectory,
+            out resolvedFullPath,
+            out error);
     }
 
     private static int CompareExplorerEntries(ExplorerEntry left, ExplorerEntry right)

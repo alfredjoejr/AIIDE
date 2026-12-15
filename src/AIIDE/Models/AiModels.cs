@@ -1,5 +1,11 @@
 namespace AIIDE.Models;
 
+public enum AiEditMode
+{
+    Review = 0,
+    Auto = 1
+}
+
 public sealed record AiProviderSettings(
     string BaseUrl,
     string Model,
@@ -9,7 +15,11 @@ public sealed record AiProviderSettings(
     string SupabasePublishableKey = AiProviderSettings.DefaultSupabasePublishableKey,
     string SupabaseUserEmail = "",
     string SupabaseAccessToken = "",
-    string SupabaseRefreshToken = "")
+    string SupabaseRefreshToken = "",
+    AiEditMode EditMode = AiEditMode.Review,
+    string LastWorkspacePath = "",
+    IReadOnlyList<string>? RecentWorkspaces = null,
+    bool AgentPanelVisible = false)
 {
     public const string DefaultSupabaseUrl = "https://jxcbdnncgchplowjwrjg.supabase.co";
     public const string DefaultSupabasePublishableKey = "sb_publishable_eQtSMWjEdc2l3A-0hxe2HA_Mu3TmkqU";

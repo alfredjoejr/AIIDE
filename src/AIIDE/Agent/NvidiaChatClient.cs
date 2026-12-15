@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -8,7 +10,7 @@ namespace AIIDE.Agent;
 public sealed class NvidiaChatClient
 {
     public const int TargetEmbeddingDimensions = 1024;
-    private const int DefaultMaxTokens = 8192;
+    private const int DefaultMaxTokens = 16384;
     private readonly HttpClient _httpClient = new()
     {
         Timeout = TimeSpan.FromMinutes(3)
@@ -157,49 +159,114 @@ public sealed class NvidiaChatClient
         ]
         """;
 
+    public async Task<(string Reply, long ElapsedMs)> TestConnectionAsync(
+        AiProviderSettings settings,
+        CancellationToken cancellationToken)
+    {
+        if (Uri.TryCreate(settings.BaseUrl.Trim(), UriKind.Absolute, out var apiUri) &&
+            apiUri.Host.Equals("integrate.api.nvidia.com", StringComparison.OrdinalIgnoreCase) &&
+            string.IsNullOrWhiteSpace(settings.ApiKey))
+        {
+            throw new InvalidOperationException("Enter your NVIDIA API key (nvapi-...) before testing.");
+        }
+
+        var sw = Stopwatch.StartNew();
+        var completion = await CompleteAsync(
+            settings,
+            [new AiMessage("user", "Reply with the exact phrase: Nemotron online.")],
+            includeTools: false,
+            cancellationToken,
+            maxTokens: 1024,
+            enableThinking: false);
+        sw.Stop();
+
+        var reply = string.IsNullOrWhiteSpace(completion.Content)
+            ? "(Connected, empty response)"
+            : completion.Content.Trim();
+        return (reply, sw.ElapsedMilliseconds);
+    }
+
     public async Task<AiCompletion> CompleteAsync(
         AiProviderSettings settings,
         IReadOnlyList<AiMessage> messages,
         bool includeTools,
         CancellationToken cancellationToken,
-        int maxTokens = DefaultMaxTokens)
+        int maxTokens = DefaultMaxTokens,
+        bool? enableThinking = null)
     {
         if (string.IsNullOrWhiteSpace(settings.Model))
         {
             throw new InvalidOperationException("Set a model name in AI Builder settings.");
         }
         var endpoint = BuildEndpoint(settings.BaseUrl, "/chat/completions");
-        var requestBody = new JsonObject
-        {
-            ["model"] = settings.Model,
-            ["messages"] = BuildMessages(messages),
-            ["temperature"] = 0.2,
-            ["max_tokens"] = maxTokens
-        };
-        if (includeTools)
-        {
-            requestBody["tools"] = JsonNode.Parse(ToolDefinitions);
-            requestBody["tool_choice"] = "auto";
-        }
 
-        using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        var useTools = includeTools;
+        var useThinkingKwargs = endpoint.Host.EndsWith("nvidia.com", StringComparison.OrdinalIgnoreCase) &&
+                                settings.Model.Contains("nemotron-3", StringComparison.OrdinalIgnoreCase);
+        string responseBody = string.Empty;
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json")
-        };
-        if (!string.IsNullOrWhiteSpace(settings.ApiKey))
-        {
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
-        }
+            var requestBody = new JsonObject
+            {
+                ["model"] = settings.Model,
+                ["messages"] = BuildMessages(messages),
+                ["temperature"] = 0.2,
+                ["max_tokens"] = maxTokens
+            };
+            if (useThinkingKwargs)
+            {
+                requestBody["chat_template_kwargs"] = new JsonObject
+                {
+                    ["enable_thinking"] = enableThinking ?? true
+                };
+            }
+            if (useTools)
+            {
+                requestBody["tools"] = JsonNode.Parse(ToolDefinitions);
+                requestBody["tool_choice"] = "auto";
+            }
 
-        using var response = await _httpClient.SendAsync(
-            request,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
-        var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+            {
+                Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+            {
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
+            }
+
+            using var response = await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken);
+            responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (response.IsSuccessStatusCode)
+            {
+                break;
+            }
+
+            var statusCode = (int)response.StatusCode;
+            var supportsThinkingRetry = useThinkingKwargs &&
+                                        statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                                        responseBody.Contains("chat_template_kwargs", StringComparison.OrdinalIgnoreCase);
+            if (supportsThinkingRetry)
+            {
+                useThinkingKwargs = false;
+                continue;
+            }
+
+            var supportsToolRetry = useTools &&
+                                    statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                                    (responseBody.Contains("tool", StringComparison.OrdinalIgnoreCase) ||
+                                     responseBody.Contains("function", StringComparison.OrdinalIgnoreCase));
+            if (supportsToolRetry)
+            {
+                useTools = false;
+                continue;
+            }
+
             throw new HttpRequestException(
-                $"NVIDIA-compatible API returned {(int)response.StatusCode} ({response.ReasonPhrase}): {ReadErrorMessage(responseBody)}",
+                $"NVIDIA-compatible API returned {statusCode} ({response.ReasonPhrase}): {ReadErrorMessage(responseBody)}",
                 null,
                 response.StatusCode);
         }
@@ -207,10 +274,7 @@ public sealed class NvidiaChatClient
         using var document = JsonDocument.Parse(responseBody);
         var choice = document.RootElement.GetProperty("choices")[0];
         var assistant = choice.GetProperty("message");
-        var content = assistant.TryGetProperty("content", out var contentElement) &&
-                      contentElement.ValueKind == JsonValueKind.String
-            ? contentElement.GetString()
-            : null;
+        var content = ExtractMessageContent(assistant);
 
         var toolCalls = new List<AiToolCall>();
         if (assistant.TryGetProperty("tool_calls", out var toolCallsElement) &&
@@ -355,6 +419,55 @@ public sealed class NvidiaChatClient
         }
 
         return result;
+    }
+
+    public static string? ExtractMessageContent(JsonElement assistant)
+    {
+        string? raw = null;
+        if (assistant.TryGetProperty("content", out var contentElement))
+        {
+            if (contentElement.ValueKind == JsonValueKind.String)
+            {
+                raw = contentElement.GetString();
+            }
+            else if (contentElement.ValueKind == JsonValueKind.Array)
+            {
+                var sb = new StringBuilder();
+                foreach (var part in contentElement.EnumerateArray())
+                {
+                    if (part.ValueKind == JsonValueKind.Object &&
+                        part.TryGetProperty("text", out var textElement) &&
+                        textElement.ValueKind == JsonValueKind.String)
+                    {
+                        sb.Append(textElement.GetString());
+                    }
+                }
+                raw = sb.ToString();
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            var closeThinkIndex = raw.LastIndexOf("</think>", StringComparison.OrdinalIgnoreCase);
+            if (closeThinkIndex >= 0)
+            {
+                var afterThink = raw[(closeThinkIndex + "</think>".Length)..].Trim();
+                if (!string.IsNullOrWhiteSpace(afterThink))
+                {
+                    return afterThink;
+                }
+            }
+            return raw;
+        }
+
+        if (assistant.TryGetProperty("reasoning_content", out var reasoningElement) &&
+            reasoningElement.ValueKind == JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(reasoningElement.GetString()))
+        {
+            return reasoningElement.GetString()!.Trim();
+        }
+
+        return null;
     }
 
     private static JsonArray BuildMessages(IReadOnlyList<AiMessage> messages)

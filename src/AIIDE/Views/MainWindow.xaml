@@ -93,7 +93,7 @@
                     <MenuFlyoutItem Text="Open File..." Tag="file.openFile" KeyboardAcceleratorTextOverride="Ctrl+O" Click="MenuCommand_Click" />
                     <MenuFlyoutItem Text="Open Folder..." Tag="file.openFolder" KeyboardAcceleratorTextOverride="Ctrl+K Ctrl+O" Click="MenuCommand_Click" />
                     <MenuFlyoutItem Text="Open Workspace from File..." Tag="file.openWorkspace" Click="MenuCommand_Click" />
-                    <MenuFlyoutSubItem Text="Open Recent">
+                    <MenuFlyoutSubItem x:Name="MenuOpenRecent" Text="Open Recent">
                         <MenuFlyoutItem Text="No recent items" IsEnabled="False" />
                         <MenuFlyoutSeparator />
                         <MenuFlyoutItem Text="More..." Tag="file.openRecent" Click="MenuCommand_Click" />
@@ -400,7 +400,7 @@
                     BorderThickness="0,0,1,0">
                 <Grid>
                     <!-- Explorer View -->
-                    <Grid x:Name="ExplorerView" RowDefinitions="35,Auto,*,Auto,Auto">
+                    <Grid x:Name="ExplorerView" RowDefinitions="35,Auto,Auto,*,Auto,Auto">
                         <Grid Grid.Row="0" ColumnDefinitions="*,Auto" Padding="16,0,8,0">
                             <TextBlock Text="EXPLORER" Style="{StaticResource SideHeaderTextStyle}" />
                             <Button Grid.Column="1" Style="{StaticResource FlatIconButtonStyle}" Width="24" Height="24"
@@ -417,10 +417,11 @@
                             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
                                 <Button x:Name="NewFileButton" Style="{StaticResource FlatIconButtonStyle}"
                                         Width="22" Height="22" IsEnabled="False"
-                                        ToolTipService.ToolTip="New File..." Click="NewFileButton_Click">
+                                        ToolTipService.ToolTip="New File... (Ctrl+N)" Click="NewFileButton_Click">
                                     <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE8A5;" FontSize="12" />
                                 </Button>
-                                <Button Style="{StaticResource FlatIconButtonStyle}" Width="22" Height="22"
+                                <Button x:Name="NewFolderButton" Style="{StaticResource FlatIconButtonStyle}"
+                                        Width="22" Height="22" IsEnabled="False"
                                         Tag="explorer.newFolder" ToolTipService.ToolTip="New Folder..." Click="MenuCommand_Click">
                                     <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE8F4;" FontSize="12" />
                                 </Button>
@@ -435,7 +436,58 @@
                             </StackPanel>
                         </Grid>
 
-                        <Grid Grid.Row="2">
+                        <!-- Inline New File / New Folder Row -->
+                        <Border x:Name="InlineCreatePanel"
+                                Grid.Row="2"
+                                Background="#202020"
+                                BorderBrush="#2B2B2B"
+                                BorderThickness="0,0,0,1"
+                                Padding="10,4,8,6"
+                                Visibility="Collapsed">
+                            <StackPanel Spacing="4">
+                                <TextBlock x:Name="InlineCreateParentText"
+                                           Text="New file in /"
+                                           FontSize="10"
+                                           Foreground="#9D9D9D"
+                                           TextTrimming="CharacterEllipsis" />
+                                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="4">
+                                    <TextBlock x:Name="InlineCreateBadge"
+                                               Grid.Column="0"
+                                               Text="TXT"
+                                               Width="26"
+                                               FontSize="10"
+                                               FontWeight="SemiBold"
+                                               Foreground="#A0A0A0"
+                                               VerticalAlignment="Center" />
+                                    <TextBox x:Name="InlineCreateBox"
+                                             Grid.Column="1"
+                                             Height="24"
+                                             MinHeight="24"
+                                             Padding="6,2"
+                                             FontSize="12"
+                                             Background="#181818"
+                                             BorderBrush="#0078D4"
+                                             BorderThickness="1"
+                                             PlaceholderText="filename.ext (Enter to create, Esc to cancel)"
+                                             TextChanged="InlineCreateBox_TextChanged"
+                                             KeyDown="InlineCreateBox_KeyDown"
+                                             LostFocus="InlineCreateBox_LostFocus" />
+                                </Grid>
+                                <Border x:Name="InlineCreateErrorBorder"
+                                        Background="#5A1D1D"
+                                        BorderBrush="#BE1100"
+                                        BorderThickness="1"
+                                        Padding="6,3"
+                                        Visibility="Collapsed">
+                                    <TextBlock x:Name="InlineCreateErrorText"
+                                               FontSize="11"
+                                               Foreground="#F48771"
+                                               TextWrapping="Wrap" />
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <Grid Grid.Row="3">
                             <StackPanel x:Name="NoFolderPanel" Padding="20,16" Spacing="12" Visibility="Visible">
                                 <TextBlock Text="You have not yet opened a folder."
                                            Foreground="#CCCCCC" FontSize="13" TextWrapping="Wrap" />
@@ -488,13 +540,13 @@
                             </ListView>
                         </Grid>
 
-                        <Border Grid.Row="3" Height="22" BorderBrush="#2B2B2B" BorderThickness="0,1,0,0" Padding="10,0">
+                        <Border Grid.Row="4" Height="22" BorderBrush="#2B2B2B" BorderThickness="0,1,0,0" Padding="10,0">
                             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                 <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE76C;" FontSize="9" Foreground="#CCCCCC" />
                                 <TextBlock Text="OUTLINE" FontSize="11" FontWeight="SemiBold" Foreground="#CCCCCC" />
                             </StackPanel>
                         </Border>
-                        <Border Grid.Row="4" Height="22" BorderBrush="#2B2B2B" BorderThickness="0,1,0,0" Padding="10,0">
+                        <Border Grid.Row="5" Height="22" BorderBrush="#2B2B2B" BorderThickness="0,1,0,0" Padding="10,0">
                             <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                                 <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE76C;" FontSize="9" Foreground="#CCCCCC" />
                                 <TextBlock Text="TIMELINE" FontSize="11" FontWeight="SemiBold" Foreground="#CCCCCC" />
@@ -574,7 +626,10 @@
                         </Grid>
                         <TextBox Grid.Row="1" Margin="12,4,12,8" PlaceholderText="Search Extensions in Marketplace"
                                  Background="#252526" BorderBrush="#3C3C3C" />
-                        <ScrollViewer Grid.Row="2" Padding="12,0">
+                        <ScrollViewer Grid.Row="2"
+                                      Padding="12,0"
+                                      HorizontalScrollMode="Disabled"
+                                      HorizontalScrollBarVisibility="Disabled">
                             <StackPanel Spacing="8">
                                 <TextBlock Text="RECOMMENDED" FontSize="11" FontWeight="SemiBold" Foreground="#BBBBBB" />
                                 <Border Background="#202020" BorderBrush="#2B2B2B" BorderThickness="1" CornerRadius="4" Padding="10">
@@ -708,15 +763,19 @@
                                Foreground="#868686"
                                IsHitTestVisible="False" />
 
-                    <ScrollViewer x:Name="WelcomePage" Background="#1F1F1F" Visibility="Visible">
-                        <StackPanel MaxWidth="760" Margin="48,40" Spacing="28">
+                    <ScrollViewer x:Name="WelcomePage"
+                                  Background="#1F1F1F"
+                                  HorizontalScrollMode="Disabled"
+                                  HorizontalScrollBarVisibility="Disabled"
+                                  Visibility="Visible">
+                        <StackPanel x:Name="WelcomeContentPanel" MaxWidth="760" HorizontalAlignment="Stretch" Margin="32,28" Spacing="24">
                             <StackPanel Spacing="4">
                                 <TextBlock Text="AIIDE" FontSize="38" FontWeight="Light" Foreground="#E5E5E5" />
-                                <TextBlock Text="Editing evolved &#183; 4-Layer Model-Agnostic Memory" FontSize="16" Foreground="#9D9D9D" />
+                                <TextBlock Text="Editing evolved &#183; 4-Layer Model-Agnostic Memory" FontSize="16" Foreground="#9D9D9D" TextWrapping="Wrap" />
                             </StackPanel>
 
-                            <Grid ColumnDefinitions="*,*" ColumnSpacing="48">
-                                <StackPanel Grid.Column="0" Spacing="18">
+                            <Grid x:Name="WelcomeColumnsGrid" ColumnDefinitions="*,*" RowDefinitions="Auto,Auto" ColumnSpacing="28" RowSpacing="20">
+                                <StackPanel x:Name="WelcomeStartPanel" Grid.Column="0" Spacing="18">
                                     <StackPanel Spacing="6">
                                         <TextBlock Text="Start" FontSize="15" FontWeight="SemiBold" Foreground="#CCCCCC" />
                                         <HyperlinkButton Tag="file.newFile" Click="MenuCommand_Click" Padding="0">
@@ -747,22 +806,24 @@
 
                                     <StackPanel Spacing="4">
                                         <TextBlock Text="Recent" FontSize="15" FontWeight="SemiBold" Foreground="#CCCCCC" />
-                                        <TextBlock Text="No recent folders" FontSize="12" Foreground="#868686" />
+                                        <StackPanel x:Name="WelcomeRecentList" Spacing="4">
+                                            <TextBlock x:Name="WelcomeNoRecentText" Text="No recent folders" FontSize="12" Foreground="#868686" TextWrapping="Wrap" />
+                                        </StackPanel>
                                     </StackPanel>
                                 </StackPanel>
 
-                                <StackPanel Grid.Column="1" Spacing="10">
+                                <StackPanel x:Name="WelcomeWalkthroughsPanel" Grid.Column="1" Spacing="10">
                                     <TextBlock Text="Walkthroughs" FontSize="15" FontWeight="SemiBold" Foreground="#CCCCCC" />
                                     <Border Background="#252526" BorderBrush="#2B2B2B" BorderThickness="1" CornerRadius="6" Padding="12">
                                         <StackPanel Spacing="4">
-                                            <TextBlock Text="Get started with AIIDE" FontWeight="SemiBold" Foreground="#CCCCCC" />
+                                            <TextBlock Text="Get started with AIIDE" FontWeight="SemiBold" Foreground="#CCCCCC" TextWrapping="Wrap" />
                                             <TextBlock Text="Open a workspace folder, browse files in Explorer, and run commands in the integrated PowerShell terminal."
                                                        FontSize="12" Foreground="#9D9D9D" TextWrapping="Wrap" />
                                         </StackPanel>
                                     </Border>
                                     <Border Background="#252526" BorderBrush="#2B2B2B" BorderThickness="1" CornerRadius="6" Padding="12">
                                         <StackPanel Spacing="4">
-                                            <TextBlock Text="Learn the 4-layer memory" FontWeight="SemiBold" Foreground="#CCCCCC" />
+                                            <TextBlock Text="Learn the 4-layer memory" FontWeight="SemiBold" Foreground="#CCCCCC" TextWrapping="Wrap" />
                                             <TextBlock Text="Working context, repo AGENTS.md rules, semantic hybrid search, and episodic checkpoints stay synced in SQLite and Supabase."
                                                        FontSize="12" Foreground="#9D9D9D" TextWrapping="Wrap" />
                                         </StackPanel>
@@ -783,39 +844,45 @@
                         BorderBrush="#2B2B2B"
                         BorderThickness="0,1,0,0">
                     <Grid RowDefinitions="35,*">
-                        <Grid Grid.Row="0" Padding="10,0,8,0" ColumnDefinitions="*,Auto">
-                            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8">
-                                <Button x:Name="PanelTabProblems" Style="{StaticResource PanelTabButtonStyle}" Tag="problems" Click="PanelTab_Click">
-                                    <Grid>
-                                        <TextBlock x:Name="PanelTabProblemsText" Text="PROBLEMS" VerticalAlignment="Center" Foreground="#9D9D9D" />
-                                        <Border x:Name="PanelTabProblemsUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
-                                    </Grid>
-                                </Button>
-                                <Button x:Name="PanelTabOutput" Style="{StaticResource PanelTabButtonStyle}" Tag="output" Click="PanelTab_Click">
-                                    <Grid>
-                                        <TextBlock x:Name="PanelTabOutputText" Text="OUTPUT" VerticalAlignment="Center" Foreground="#9D9D9D" />
-                                        <Border x:Name="PanelTabOutputUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
-                                    </Grid>
-                                </Button>
-                                <Button x:Name="PanelTabDebug" Style="{StaticResource PanelTabButtonStyle}" Tag="debug" Click="PanelTab_Click">
-                                    <Grid>
-                                        <TextBlock x:Name="PanelTabDebugText" Text="DEBUG CONSOLE" VerticalAlignment="Center" Foreground="#9D9D9D" />
-                                        <Border x:Name="PanelTabDebugUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
-                                    </Grid>
-                                </Button>
-                                <Button x:Name="PanelTabTerminal" Style="{StaticResource PanelTabButtonStyle}" Tag="terminal" Click="PanelTab_Click">
-                                    <Grid>
-                                        <TextBlock x:Name="PanelTabTerminalText" Text="TERMINAL" VerticalAlignment="Center" Foreground="#9D9D9D" />
-                                        <Border x:Name="PanelTabTerminalUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
-                                    </Grid>
-                                </Button>
-                                <Button x:Name="PanelTabPorts" Style="{StaticResource PanelTabButtonStyle}" Tag="ports" Click="PanelTab_Click">
-                                    <Grid>
-                                        <TextBlock x:Name="PanelTabPortsText" Text="PORTS" VerticalAlignment="Center" Foreground="#9D9D9D" />
-                                        <Border x:Name="PanelTabPortsUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
-                                    </Grid>
-                                </Button>
-                            </StackPanel>
+                        <Grid Grid.Row="0" Padding="10,0,8,0" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <ScrollViewer Grid.Column="0"
+                                          HorizontalScrollMode="Auto"
+                                          HorizontalScrollBarVisibility="Hidden"
+                                          VerticalScrollMode="Disabled"
+                                          VerticalScrollBarVisibility="Disabled">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button x:Name="PanelTabProblems" Style="{StaticResource PanelTabButtonStyle}" Tag="problems" Click="PanelTab_Click">
+                                        <Grid>
+                                            <TextBlock x:Name="PanelTabProblemsText" Text="PROBLEMS" VerticalAlignment="Center" Foreground="#9D9D9D" />
+                                            <Border x:Name="PanelTabProblemsUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
+                                        </Grid>
+                                    </Button>
+                                    <Button x:Name="PanelTabOutput" Style="{StaticResource PanelTabButtonStyle}" Tag="output" Click="PanelTab_Click">
+                                        <Grid>
+                                            <TextBlock x:Name="PanelTabOutputText" Text="OUTPUT" VerticalAlignment="Center" Foreground="#9D9D9D" />
+                                            <Border x:Name="PanelTabOutputUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
+                                        </Grid>
+                                    </Button>
+                                    <Button x:Name="PanelTabDebug" Style="{StaticResource PanelTabButtonStyle}" Tag="debug" Click="PanelTab_Click">
+                                        <Grid>
+                                            <TextBlock x:Name="PanelTabDebugText" Text="DEBUG CONSOLE" VerticalAlignment="Center" Foreground="#9D9D9D" />
+                                            <Border x:Name="PanelTabDebugUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
+                                        </Grid>
+                                    </Button>
+                                    <Button x:Name="PanelTabTerminal" Style="{StaticResource PanelTabButtonStyle}" Tag="terminal" Click="PanelTab_Click">
+                                        <Grid>
+                                            <TextBlock x:Name="PanelTabTerminalText" Text="TERMINAL" VerticalAlignment="Center" Foreground="#9D9D9D" />
+                                            <Border x:Name="PanelTabTerminalUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
+                                        </Grid>
+                                    </Button>
+                                    <Button x:Name="PanelTabPorts" Style="{StaticResource PanelTabButtonStyle}" Tag="ports" Click="PanelTab_Click">
+                                        <Grid>
+                                            <TextBlock x:Name="PanelTabPortsText" Text="PORTS" VerticalAlignment="Center" Foreground="#9D9D9D" />
+                                            <Border x:Name="PanelTabPortsUnderline" Height="1" VerticalAlignment="Bottom" Background="#E7E7E7" Visibility="Collapsed" />
+                                        </Grid>
+                                    </Button>
+                                </StackPanel>
+                            </ScrollViewer>
 
                             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
                                 <TextBlock x:Name="TerminalState" Text="powershell" FontSize="11" Foreground="#9D9D9D" Margin="0,0,8,0" VerticalAlignment="Center" />
@@ -974,31 +1041,61 @@
                         </StackPanel>
                     </Grid>
 
-                    <ScrollViewer x:Name="AiChatScroll" Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="10">
-                        <ItemsControl ItemsSource="{x:Bind AiMessages}">
-                            <ItemsControl.ItemTemplate>
-                                <DataTemplate>
-                                    <Border Background="#252526"
-                                            BorderBrush="#2B2B2B"
-                                            BorderThickness="1"
-                                            CornerRadius="6"
-                                            Padding="10"
-                                            Margin="0,0,0,8">
-                                        <StackPanel Spacing="4">
-                                            <TextBlock Text="{Binding RoleLabel}"
-                                                       FontSize="11"
-                                                       FontWeight="SemiBold"
-                                                       Foreground="#9CDCFE" />
-                                            <TextBlock Text="{Binding Content}"
-                                                       TextWrapping="Wrap"
-                                                       IsTextSelectionEnabled="True"
-                                                       Foreground="#CCCCCC" />
-                                        </StackPanel>
-                                    </Border>
-                                </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
-                    </ScrollViewer>
+                    <Grid Grid.Row="1">
+                        <ScrollViewer x:Name="AiChatScroll"
+                                      HorizontalScrollMode="Disabled"
+                                      HorizontalScrollBarVisibility="Disabled"
+                                      VerticalScrollBarVisibility="Auto"
+                                      Padding="10">
+                            <ItemsControl ItemsSource="{x:Bind AiMessages}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="#252526"
+                                                BorderBrush="#2B2B2B"
+                                                BorderThickness="1"
+                                                CornerRadius="6"
+                                                Padding="10"
+                                                Margin="0,0,0,8">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="{Binding RoleLabel}"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold"
+                                                           Foreground="#9CDCFE" />
+                                                <TextBlock Text="{Binding Content}"
+                                                           TextWrapping="Wrap"
+                                                           IsTextSelectionEnabled="True"
+                                                           Foreground="#CCCCCC" />
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+
+                        <StackPanel x:Name="AiEmptyStatePanel"
+                                    VerticalAlignment="Center"
+                                    HorizontalAlignment="Stretch"
+                                    Padding="16"
+                                    Spacing="10">
+                            <TextBlock Text="AIIDE Agent"
+                                       FontSize="15"
+                                       FontWeight="SemiBold"
+                                       Foreground="#CCCCCC"
+                                       TextWrapping="Wrap" />
+                            <TextBlock x:Name="AiEmptyStateSubtitle"
+                                       Text="Chat immediately with Enter to send (Shift+Enter for newline). Open a folder to enable workspace tools and 4-layer project memory."
+                                       FontSize="12"
+                                       Foreground="#9D9D9D"
+                                       TextWrapping="Wrap" />
+                            <Button x:Name="AiConfigureKeyButton"
+                                    Background="#0078D4"
+                                    Foreground="White"
+                                    HorizontalAlignment="Stretch"
+                                    Click="AiSettingsButton_Click">
+                                <TextBlock Text="Configure API Key &amp; Model" TextWrapping="Wrap" TextAlignment="Center" />
+                            </Button>
+                        </StackPanel>
+                    </Grid>
 
                     <Border x:Name="PendingEditPanel"
                             Grid.Row="2"
@@ -1038,32 +1135,74 @@
                                      MaxHeight="160"
                                      Background="Transparent"
                                      BorderThickness="0"
-                                     PlaceholderText="Ask anything, @ to mention files..." />
-                            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                                     PreviewKeyDown="AiPromptBox_PreviewKeyDown"
+                                     PlaceholderText="Ask anything... (Enter to send, Shift+Enter for newline)" />
+                            <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="6">
+                                <Button x:Name="AiModeButton"
+                                        Grid.Column="0"
+                                        Height="24"
+                                        MinHeight="24"
+                                        MinWidth="0"
+                                        Padding="7,0"
+                                        CornerRadius="4"
+                                        Background="#2A2A2A"
+                                        BorderBrush="#3C3C3C"
+                                        BorderThickness="1"
+                                        ToolTipService.ToolTip="Switch edit mode (Ctrl+Alt+M)">
+                                    <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                                        <FontIcon x:Name="AiModeIcon"
+                                                  FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                  Glyph="&#xEA18;"
+                                                  FontSize="10"
+                                                  Foreground="#9CDCFE" />
+                                        <TextBlock x:Name="AiModeLabel"
+                                                   Text="Review"
+                                                   FontSize="11"
+                                                   Foreground="#E0E0E0" />
+                                        <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                                                  Glyph="&#xE70D;"
+                                                  FontSize="8"
+                                                  Foreground="#9D9D9D" />
+                                    </StackPanel>
+                                    <Button.Flyout>
+                                        <MenuFlyout Placement="TopEdgeAlignedLeft">
+                                            <ToggleMenuFlyoutItem x:Name="AiModeReviewItem"
+                                                                  Text="Review &#x2014; Ask before applying edits"
+                                                                  Tag="review"
+                                                                  IsChecked="True"
+                                                                  Click="AiModeMenuItem_Click" />
+                                            <ToggleMenuFlyoutItem x:Name="AiModeAutoItem"
+                                                                  Text="Auto &#x00B7; Turbo &#x2014; Apply edits without asking"
+                                                                  Tag="auto"
+                                                                  Click="AiModeMenuItem_Click" />
+                                        </MenuFlyout>
+                                    </Button.Flyout>
+                                </Button>
                                 <TextBlock x:Name="AiModelText"
-                                           Grid.Column="0"
+                                           Grid.Column="1"
                                            Text="Nemotron"
                                            FontSize="11"
                                            Foreground="#9D9D9D"
                                            VerticalAlignment="Center"
                                            TextTrimming="CharacterEllipsis" />
                                 <TextBlock x:Name="AiUsageText"
-                                           Grid.Column="1"
-                                           Text="Open a folder to start"
+                                           Grid.Column="2"
+                                           MaxWidth="135"
+                                           Text="Ready"
                                            VerticalAlignment="Center"
                                            FontSize="10"
                                            Foreground="#868686"
                                            TextTrimming="CharacterEllipsis" />
                                 <Button x:Name="AiSendButton"
-                                        Grid.Column="2"
+                                        Grid.Column="3"
                                         Width="32" Height="28"
                                         Padding="0"
                                         MinWidth="32" MinHeight="28"
                                         Background="#0078D4"
                                         Foreground="White"
-                                        ToolTipService.ToolTip="Send"
+                                        ToolTipService.ToolTip="Send (Enter)"
                                         Click="AiSendButton_Click">
-                                    <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE724;" FontSize="12" />
+                                    <FontIcon x:Name="AiSendButtonIcon" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" Glyph="&#xE724;" FontSize="12" />
                                 </Button>
                             </Grid>
                         </StackPanel>

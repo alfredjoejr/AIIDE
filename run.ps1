@@ -25,11 +25,12 @@ try {
     }
 
     $monacoAssets = Join-Path $projectRoot "src\AIIDE\WebAssets\vs\loader.js"
-    if (-not (Test-Path -LiteralPath $monacoAssets)) {
-        Write-Host "Preparing Monaco editor assets..."
+    $xtermAssets = Join-Path $projectRoot "src\AIIDE\WebAssets\xterm\xterm.js"
+    if (-not (Test-Path -LiteralPath $monacoAssets) -or -not (Test-Path -LiteralPath $xtermAssets)) {
+        Write-Host "Preparing Monaco and xterm web assets..."
         & npm.cmd run copy:monaco
         if ($LASTEXITCODE -ne 0) {
-            throw "Monaco asset preparation failed with exit code $LASTEXITCODE."
+            throw "Web asset preparation failed with exit code $LASTEXITCODE."
         }
     }
 

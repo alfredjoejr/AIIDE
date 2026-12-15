@@ -5,6 +5,8 @@
     "copy:monaco": "node scripts/copy-monaco.mjs"
   },
   "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "monaco-editor": "0.58.0"
   }
 }

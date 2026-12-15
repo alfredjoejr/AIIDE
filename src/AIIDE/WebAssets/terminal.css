@@ -1,0 +1,44 @@
+html,
+body,
+#terminal-container {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: #181818;
+}
+
+#terminal-container {
+  position: relative;
+}
+
+.term-pane {
+  position: absolute;
+  inset: 0;
+  padding: 6px 8px 4px 10px;
+  box-sizing: border-box;
+  display: none;
+  background: #181818;
+}
+
+.term-pane.active {
+  display: block;
+}
+
+.xterm-viewport::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.xterm-viewport::-webkit-scrollbar-track {
+  background: #181818;
+}
+
+.xterm-viewport::-webkit-scrollbar-thumb {
+  background: rgba(121, 121, 121, 0.4);
+}
+
+.xterm-viewport::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 100, 100, 0.7);
+}

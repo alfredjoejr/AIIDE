@@ -3,3 +3,4 @@
 .vs/
 node_modules/
 src/AIIDE/WebAssets/vs/
+src/AIIDE/WebAssets/xterm/

@@ -22,6 +22,7 @@ public sealed partial class MainWindow : Window
     private readonly AiMemoryStore _aiMemoryStore = new();
     private readonly NvidiaChatClient _nvidiaClient = new();
     private readonly SupabaseMemoryClient _supabaseClient = new();
+    private readonly SemaphoreSlim _webViewInitLock = new(1, 1);
     private readonly AiCodingAgent _aiAgent;
     private readonly Task _aiInitialization;
     private string? _workspacePath;
@@ -30,7 +31,6 @@ public sealed partial class MainWindow : Window
     private bool _aiStorageReady;
     private bool _aiBusy;
     private bool _editorReady;
-    private bool _commandRunning;
     private AiProviderSettings _aiSettings = AiProviderSettings.Default;
 
     public ObservableCollection<EditorTab> Tabs => _tabs;
@@ -43,7 +43,9 @@ public sealed partial class MainWindow : Window
         _aiAgent = new AiCodingAgent(_aiMemoryStore, _nvidiaClient, _supabaseClient);
         _aiAgent.SetSessionRefreshCallback(OnSupabaseSessionRefreshedAsync);
         _aiInitialization = InitializeAiAsync();
+        InitializeShell();
         InitializeEditor();
+        InitializeTerminal();
     }
 
     private async void InitializeEditor()
@@ -58,7 +60,16 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
-            await EditorWebView.EnsureCoreWebView2Async();
+            await _webViewInitLock.WaitAsync();
+            try
+            {
+                await EditorWebView.EnsureCoreWebView2Async();
+            }
+            finally
+            {
+                _webViewInitLock.Release();
+            }
+            EditorWebView.DefaultBackgroundColor = Windows.UI.Color.FromArgb(255, 31, 31, 31);
             EditorWebView.CoreWebView2.WebMessageReceived += CoreWebView2_WebMessageReceived;
             EditorWebView.CoreWebView2.SetVirtualHostNameToFolderMapping(
                 "aiide.local",
@@ -68,9 +79,16 @@ public sealed partial class MainWindow : Window
         }
         catch (Exception exception)
         {
-            EditorFallback.Text = "The editor could not start. Check that the WebView2 Runtime is installed.";
-            SetStatus($"Editor initialization failed: {exception.Message}");
+            var reason = FirstMessageLine(exception.Message);
+            EditorFallback.Text = $"The editor could not start: {reason}";
+            SetStatus($"Editor initialization failed: {reason}");
         }
+    }
+
+    private static string FirstMessageLine(string message)
+    {
+        var lines = message.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return lines.Length > 0 ? lines[0] : message;
     }
 
     private async void OpenFolderButton_Click(object sender, RoutedEventArgs e)
@@ -136,8 +154,10 @@ public sealed partial class MainWindow : Window
         }
 
         _workspacePath = folder.Path;
-        WorkspaceLabel.Text = folder.Name;
+        WorkspaceLabel.Text = folder.Name.ToUpperInvariant();
+        CommandCenterText.Text = folder.Name;
         NewFileButton.IsEnabled = true;
+        UpdateExplorerEmptyState();
         _tabs.Clear();
         _rootEntries.Clear();
         _visibleEntries.Clear();
@@ -148,7 +168,7 @@ public sealed partial class MainWindow : Window
             RefreshVisibleEntries();
 
             SetStatus($"Opened {_workspacePath}");
-            TerminalOutput.Text = $"Workspace: {_workspacePath}{Environment.NewLine}";
+            CreateTerminalSession(workingDirectory: _workspacePath);
             await LoadProjectAiAsync(_workspacePath);
         }
         catch (Exception exception)
@@ -349,8 +369,14 @@ public sealed partial class MainWindow : Window
 
     private void TabList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        SaveButton.IsEnabled = _editorReady && TabList.SelectedItem is EditorTab;
-        if (!_editorReady || TabList.SelectedItem is not EditorTab tab)
+        MenuSave.IsEnabled = _editorReady && TabList.SelectedItem is EditorTab;
+        if (TabList.SelectedItem is not EditorTab tab)
+        {
+            UpdateEditorStatus(null);
+            UpdateWelcomeVisibility();
+            return;
+        }
+        if (!_editorReady)
         {
             return;
         }
@@ -360,7 +386,10 @@ public sealed partial class MainWindow : Window
 
     private void ShowTabInEditor(EditorTab tab)
     {
-        SaveButton.IsEnabled = true;
+        _forceWelcome = false;
+        MenuSave.IsEnabled = true;
+        UpdateWelcomeVisibility();
+        UpdateEditorStatus(tab);
         PostEditorMessage(new
         {
             type = "open",
@@ -426,6 +455,23 @@ public sealed partial class MainWindow : Window
                 await SaveEditorContentAsync(
                     root.GetProperty("path").GetString(),
                     root.GetProperty("content").GetString());
+                return;
+            }
+
+            if (type == "cursor")
+            {
+                var line = root.GetProperty("line").GetInt32();
+                var column = root.GetProperty("column").GetInt32();
+                var selected = root.TryGetProperty("selected", out var selectedEl) ? selectedEl.GetInt32() : 0;
+                CursorStatusText.Text = selected > 0
+                    ? $"Ln {line}, Col {column} ({selected} selected)"
+                    : $"Ln {line}, Col {column}";
+                return;
+            }
+
+            if (type == "shortcut")
+            {
+                ExecuteShellCommand(root.GetProperty("id").GetString());
             }
         }
         catch (Exception exception)
@@ -470,129 +516,16 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void RunCommandButton_Click(object sender, RoutedEventArgs e)
-    {
-        await RunTerminalCommandAsync();
-    }
-
-    private async void TerminalCommand_KeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key == Windows.System.VirtualKey.Enter)
-        {
-            e.Handled = true;
-            await RunTerminalCommandAsync();
-        }
-    }
-
-    private async Task RunTerminalCommandAsync()
-    {
-        var command = TerminalCommand.Text.Trim();
-        if (command.Length == 0 || _commandRunning)
-        {
-            return;
-        }
-
-        var workingDirectory = _workspacePath ?? Environment.CurrentDirectory;
-        TerminalCommand.Text = string.Empty;
-        AppendTerminalText($"PS {workingDirectory}> {command}{Environment.NewLine}");
-        _commandRunning = true;
-        RunCommandButton.IsEnabled = false;
-        TerminalState.Text = "PowerShell Â· running";
-
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = "powershell.exe",
-                WorkingDirectory = workingDirectory,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            },
-            EnableRaisingEvents = true
-        };
-        process.StartInfo.ArgumentList.Add("-NoLogo");
-        process.StartInfo.ArgumentList.Add("-NoProfile");
-        process.StartInfo.ArgumentList.Add("-NonInteractive");
-        process.StartInfo.ArgumentList.Add("-Command");
-        process.StartInfo.ArgumentList.Add(command);
-        var capturedOutput = new System.Text.StringBuilder();
-        void AppendCapturedOutput(string line)
-        {
-            lock (capturedOutput)
-            {
-                if (capturedOutput.Length < 4000)
-                {
-                    capturedOutput.AppendLine(line);
-                }
-            }
-        }
-        process.OutputDataReceived += (_, args) =>
-        {
-            if (args.Data is not null)
-            {
-                AppendCapturedOutput(args.Data);
-                DispatcherQueue.TryEnqueue(() => AppendTerminalText(args.Data + Environment.NewLine));
-            }
-        };
-        process.ErrorDataReceived += (_, args) =>
-        {
-            if (args.Data is not null)
-            {
-                AppendCapturedOutput(args.Data);
-                DispatcherQueue.TryEnqueue(() => AppendTerminalText(args.Data + Environment.NewLine));
-            }
-        };
-
-        try
-        {
-            process.Start();
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-            await process.WaitForExitAsync();
-            AppendTerminalText($"[exit code {process.ExitCode}]{Environment.NewLine}");
-            SetStatus($"Command finished with exit code {process.ExitCode}");
-            if (process.ExitCode != 0 && !string.IsNullOrWhiteSpace(_workspacePath))
-            {
-                string outputTail;
-                lock (capturedOutput)
-                {
-                    var raw = capturedOutput.ToString().Trim();
-                    outputTail = raw.Length > 600 ? raw[^600..] : raw;
-                }
-                await RecordEpisodicTraceAsync(
-                    _workspacePath,
-                    "command_failure",
-                    $"PowerShell command failed (exit {process.ExitCode}): {command}",
-                    whatFailed: string.IsNullOrWhiteSpace(outputTail) ? $"Exit code {process.ExitCode}" : outputTail,
-                    whatFixedIt: null,
-                    relatedFiles: []);
-            }
-        }
-        catch (Exception exception)
-        {
-            AppendTerminalText($"[command failed: {exception.Message}]{Environment.NewLine}");
-            SetStatus($"Command failed: {exception.Message}");
-        }
-        finally
-        {
-            _commandRunning = false;
-            RunCommandButton.IsEnabled = true;
-            TerminalState.Text = "PowerShell Â· command runner";
-        }
-    }
-
-    private void AppendTerminalText(string text)
-    {
-        TerminalOutput.Text += text;
-        TerminalOutput.SelectionStart = TerminalOutput.Text.Length;
-        TerminalOutput.SelectionLength = 0;
-    }
-
     private void SetStatus(string message)
     {
         StatusText.Text = message;
+        var entry = $"[{DateTime.Now:HH:mm:ss}] {message}{Environment.NewLine}";
+        var combined = OutputLog.Text + entry;
+        if (combined.Length > 20_000)
+        {
+            combined = combined[^15_000..];
+        }
+        OutputLog.Text = combined;
     }
 
     private void PostEditorMessage<T>(T message)

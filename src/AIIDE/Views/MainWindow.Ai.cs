@@ -50,8 +50,9 @@ public sealed partial class MainWindow : Window
             ? "SQLite + Supabase"
             : "Local SQLite";
         ModelStatusText.Text = string.IsNullOrWhiteSpace(syncSuffix)
-            ? $"{modelName} Â· {backend}"
-            : $"{modelName} Â· {syncSuffix}";
+            ? $"{modelName} \u00B7 {backend}"
+            : $"{modelName} \u00B7 {syncSuffix}";
+        AiModelText.Text = modelName;
     }
 
     private async Task LoadProjectAiAsync(string workspacePath)
@@ -175,10 +176,7 @@ public sealed partial class MainWindow : Window
 
             private void AiBuilderButton_Click(object sender, RoutedEventArgs e)
             {
-                var showPanel = AiPanel.Visibility != Visibility.Visible;
-                AiPanel.Visibility = showPanel ? Visibility.Visible : Visibility.Collapsed;
-                AiColumn.Width = new GridLength(showPanel ? 360 : 0);
-                AiBuilderButton.Content = showPanel ? "Hide AI" : "AI Builder";
+                SetAgentVisible(!_agentVisible);
             }
 
             private async void AiSettingsButton_Click(object sender, RoutedEventArgs e)
@@ -1166,14 +1164,7 @@ public sealed partial class MainWindow : Window
                         : activeTab.Content;
                 }
 
-                var terminalText = TerminalOutput.Text;
-                string? recentTerminal = null;
-                if (!string.IsNullOrWhiteSpace(terminalText))
-                {
-                    recentTerminal = terminalText.Length > 4000
-                        ? terminalText[^4000..]
-                        : terminalText;
-                }
+                var recentTerminal = GetActiveTerminalRecentText(4000);
 
                 return new WorkingMemoryContext(
                     activePath,

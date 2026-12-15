@@ -14,9 +14,12 @@ public sealed class ExplorerEntry(string path, string name, bool isDirectory, in
     public string Name { get; } = name;
     public bool IsDirectory { get; } = isDirectory;
     public int Depth { get; } = depth;
-    public Thickness Indentation => new(Depth * 12, 0, 0, 0);
+    public Thickness Indentation => new(8 + Depth * 12, 0, 0, 0);
+    public string ChevronGlyph => IsDirectory ? (IsExpanded ? "\uE70D" : "\uE76C") : string.Empty;
+    public string FileBadge => IsDirectory ? string.Empty : _language.Badge;
     public string IconBadge => IsDirectory ? (IsExpanded ? "[-]" : "[+]") : _language.Badge;
     public Brush IconBrush => IsDirectory ? FileLanguageCatalog.Folder.IconBrush : _language.IconBrush;
+
     public bool IsExpanded
     {
         get => _isExpanded;
@@ -29,8 +32,10 @@ public sealed class ExplorerEntry(string path, string name, bool isDirectory, in
             _isExpanded = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(IconBadge));
+            OnPropertyChanged(nameof(ChevronGlyph));
         }
     }
+
     public List<ExplorerEntry>? Children { get; set; }
     public string DisplayName => Name;
 

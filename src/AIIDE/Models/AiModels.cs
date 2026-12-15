@@ -41,6 +41,12 @@ public sealed record AiProviderSettings(
         !string.IsNullOrWhiteSpace(SupabaseAccessToken);
 }
 
+public sealed record AiImageAttachment(
+    string FileName,
+    string MimeType,
+    string DataUrl,
+    long ByteLength);
+
 public sealed record AiMessage(
     string Role,
     string? Content,
@@ -48,7 +54,8 @@ public sealed record AiMessage(
     string? Name = null,
     string? ToolCallsJson = null,
     int PromptTokens = 0,
-    int CompletionTokens = 0);
+    int CompletionTokens = 0,
+    IReadOnlyList<AiImageAttachment>? Images = null);
 
 public sealed record StoredAiMessage(long Id, AiMessage Message);
 

@@ -282,8 +282,20 @@ public sealed class NvidiaChatClient
                 continue;
             }
 
+            var hasImages = messages.Any(m => m.Images is { Count: > 0 });
+            var errorMessage = $"NVIDIA-compatible API returned {statusCode} ({response.ReasonPhrase}): {ReadErrorMessage(responseBody)}";
+            if (hasImages &&
+                statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                (responseBody.Contains("image", StringComparison.OrdinalIgnoreCase) ||
+                 responseBody.Contains("vision", StringComparison.OrdinalIgnoreCase) ||
+                 responseBody.Contains("multimodal", StringComparison.OrdinalIgnoreCase) ||
+                 responseBody.Contains("string", StringComparison.OrdinalIgnoreCase)))
+            {
+                errorMessage += " \u2014 This model may be text-only; switch to a vision model in Settings (e.g. nvidia/nemotron-3.5-super-vl-120b-a12b).";
+            }
+
             throw new HttpRequestException(
-                $"NVIDIA-compatible API returned {statusCode} ({response.ReasonPhrase}): {ReadErrorMessage(responseBody)}",
+                errorMessage,
                 null,
                 response.StatusCode);
         }
@@ -487,13 +499,37 @@ public sealed class NvidiaChatClient
         return null;
     }
 
-    private static JsonArray BuildMessages(IReadOnlyList<AiMessage> messages)
+    internal static JsonArray BuildMessages(IReadOnlyList<AiMessage> messages)
     {
         var result = new JsonArray();
         foreach (var source in messages)
         {
             var message = new JsonObject { ["role"] = source.Role };
-            if (source.Content is not null)
+            if (source.Images is { Count: > 0 })
+            {
+                var contentParts = new JsonArray();
+                if (!string.IsNullOrWhiteSpace(source.Content))
+                {
+                    contentParts.Add(new JsonObject
+                    {
+                        ["type"] = "text",
+                        ["text"] = source.Content
+                    });
+                }
+                foreach (var image in source.Images)
+                {
+                    contentParts.Add(new JsonObject
+                    {
+                        ["type"] = "image_url",
+                        ["image_url"] = new JsonObject
+                        {
+                            ["url"] = image.DataUrl
+                        }
+                    });
+                }
+                message["content"] = contentParts;
+            }
+            else if (source.Content is not null)
             {
                 message["content"] = source.Content;
             }

@@ -1,15 +1,26 @@
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.Json;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Graphics.Imaging;
+using Windows.Storage;
+using Windows.Storage.Pickers;
+using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI.Core;
+using WinRT.Interop;
 
 namespace AIIDE.Views;
 
 public sealed partial class MainWindow : Window
 {
+    private const int MaxPendingImages = 4;
+    private const int MaxImageBytes = 5 * 1024 * 1024;
+    private readonly List<AiImageAttachment> _pendingImages = [];
     private CancellationTokenSource? _aiTurnCts;
     private bool _stickChatToBottom = true;
     private bool _forceScrollToBottomPending;
@@ -316,15 +327,17 @@ public sealed partial class MainWindow : Window
                     RowDefinitions =
                     {
                         new RowDefinition { Height = GridLength.Auto },
+                        new RowDefinition { Height = GridLength.Auto },
                         new RowDefinition { Height = GridLength.Auto }
                     }
                 };
                 var presetButtons = new (string Label, string ModelId, int Row, int Col)[]
                 {
                     ("nemotron-3-ultra-550b", "nvidia/nemotron-3-ultra-550b-a55b", 0, 0),
-                    ("nemotron-super-49b", "nvidia/llama-3.3-nemotron-super-49b-v1", 0, 1),
-                    ("nemotron-ultra-253b", "nvidia/llama-3.1-nemotron-ultra-253b-v1", 1, 0),
-                    ("nemotron-nano-8b", "nvidia/llama-3.1-nemotron-nano-8b-v1", 1, 1)
+                    ("nemotron-3.5-super-vl (Vision)", "nvidia/nemotron-3.5-super-vl-120b-a12b", 0, 1),
+                    ("nemotron-super-49b", "nvidia/llama-3.3-nemotron-super-49b-v1", 1, 0),
+                    ("nemotron-ultra-253b", "nvidia/llama-3.1-nemotron-ultra-253b-v1", 1, 1),
+                    ("nemotron-nano-8b", "nvidia/llama-3.1-nemotron-nano-8b-v1", 2, 0)
                 };
                 foreach (var (label, modelId, row, col) in presetButtons)
                 {
@@ -1368,8 +1381,286 @@ public sealed partial class MainWindow : Window
                 SetStatus("Started new agent chat.");
             }
 
+            private async void AiAttachImageButton_Click(object sender, RoutedEventArgs e)
+            {
+                if (_aiBusy)
+                {
+                    return;
+                }
+
+                var picker = new FileOpenPicker();
+                picker.FileTypeFilter.Add(".png");
+                picker.FileTypeFilter.Add(".jpg");
+                picker.FileTypeFilter.Add(".jpeg");
+                picker.FileTypeFilter.Add(".webp");
+                picker.FileTypeFilter.Add(".gif");
+                picker.FileTypeFilter.Add(".bmp");
+                InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
+
+                var files = await picker.PickMultipleFilesAsync();
+                if (files is null || files.Count == 0)
+                {
+                    return;
+                }
+
+                foreach (var file in files)
+                {
+                    if (_pendingImages.Count >= MaxPendingImages)
+                    {
+                        SetStatus($"You can attach up to {MaxPendingImages} images per message.");
+                        break;
+                    }
+                    await AddStorageFileImageAsync(file);
+                }
+                await RefreshAttachmentsStripAsync();
+            }
+
+            private async Task AddStorageFileImageAsync(IStorageFile file)
+            {
+                var mime = GetImageMimeType(file.Name);
+                if (mime is null)
+                {
+                    return;
+                }
+
+                try
+                {
+                    using var stream = await file.OpenReadAsync();
+                    var length = stream.Size;
+                    if (length == 0 || length > MaxImageBytes)
+                    {
+                        SetStatus($"Image '{file.Name}' must be under 5 MB.");
+                        return;
+                    }
+
+                    var bytes = new byte[length];
+                    using (var reader = new DataReader(stream))
+                    {
+                        await reader.LoadAsync((uint)length);
+                        reader.ReadBytes(bytes);
+                    }
+
+                    var dataUrl = $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
+                    _pendingImages.Add(new AiImageAttachment(file.Name, mime, dataUrl, bytes.Length));
+                    SetStatus($"Attached {file.Name}");
+                }
+                catch (Exception ex)
+                {
+                    SetStatus($"Could not attach image: {ex.Message}");
+                }
+            }
+
+            private static string? GetImageMimeType(string fileName)
+            {
+                return Path.GetExtension(fileName).ToLowerInvariant() switch
+                {
+                    ".png" => "image/png",
+                    ".jpg" or ".jpeg" => "image/jpeg",
+                    ".webp" => "image/webp",
+                    ".gif" => "image/gif",
+                    ".bmp" => "image/bmp",
+                    _ => null
+                };
+            }
+
+            private async Task TryAttachClipboardImageAsync()
+            {
+                if (_pendingImages.Count >= MaxPendingImages)
+                {
+                    SetStatus($"You can attach up to {MaxPendingImages} images per message.");
+                    return;
+                }
+
+                var dataPackage = Clipboard.GetContent();
+                if (dataPackage.Contains(StandardDataFormats.Bitmap))
+                {
+                    var bitmapRef = await dataPackage.GetBitmapAsync();
+                    using var rawStream = await bitmapRef.OpenReadAsync();
+                    var decoder = await BitmapDecoder.CreateAsync(rawStream);
+                    using var softwareBitmap = await decoder.GetSoftwareBitmapAsync();
+                    using var pngStream = new InMemoryRandomAccessStream();
+                    var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, pngStream);
+                    encoder.SetSoftwareBitmap(softwareBitmap);
+                    await encoder.FlushAsync();
+
+                    if (pngStream.Size > MaxImageBytes)
+                    {
+                        SetStatus("Pasted screenshot exceeds the 5 MB limit.");
+                        return;
+                    }
+
+                    pngStream.Seek(0);
+                    var bytes = new byte[pngStream.Size];
+                    using (var reader = new DataReader(pngStream))
+                    {
+                        await reader.LoadAsync((uint)pngStream.Size);
+                        reader.ReadBytes(bytes);
+                    }
+
+                    var name = $"screenshot-{DateTime.Now:HHmmss}.png";
+                    var dataUrl = $"data:image/png;base64,{Convert.ToBase64String(bytes)}";
+                    _pendingImages.Add(new AiImageAttachment(name, "image/png", dataUrl, bytes.Length));
+                    await RefreshAttachmentsStripAsync();
+                    SetStatus($"Pasted {name}");
+                }
+                else if (dataPackage.Contains(StandardDataFormats.StorageItems))
+                {
+                    var items = await dataPackage.GetStorageItemsAsync();
+                    var addedAny = false;
+                    foreach (var item in items)
+                    {
+                        if (_pendingImages.Count >= MaxPendingImages)
+                        {
+                            break;
+                        }
+                        if (item is IStorageFile file && GetImageMimeType(file.Name) is not null)
+                        {
+                            await AddStorageFileImageAsync(file);
+                            addedAny = true;
+                        }
+                    }
+                    if (addedAny)
+                    {
+                        await RefreshAttachmentsStripAsync();
+                    }
+                }
+            }
+
+            private async Task RefreshAttachmentsStripAsync()
+            {
+                AiAttachmentsStrip.Children.Clear();
+                if (_pendingImages.Count == 0)
+                {
+                    AiAttachmentsScroll.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                AiAttachmentsScroll.Visibility = Visibility.Visible;
+                for (var i = 0; i < _pendingImages.Count; i++)
+                {
+                    var attachment = _pendingImages[i];
+                    var thumb = new Image
+                    {
+                        Width = 30,
+                        Height = 30,
+                        Stretch = Microsoft.UI.Xaml.Media.Stretch.UniformToFill
+                    };
+                    try
+                    {
+                        var commaIndex = attachment.DataUrl.IndexOf(',');
+                        if (commaIndex > 0)
+                        {
+                            var rawBytes = Convert.FromBase64String(attachment.DataUrl[(commaIndex + 1)..]);
+                            using var mem = new InMemoryRandomAccessStream();
+                            await mem.WriteAsync(rawBytes.AsBuffer());
+                            mem.Seek(0);
+                            var bmp = new BitmapImage();
+                            await bmp.SetSourceAsync(mem);
+                            thumb.Source = bmp;
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore preview decode errors; attachment metadata still remains attached.
+                    }
+
+                    var removeBtn = new Button
+                    {
+                        Width = 18,
+                        Height = 18,
+                        Padding = new Thickness(0),
+                        MinWidth = 0,
+                        MinHeight = 0,
+                        Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                        BorderThickness = new Thickness(0),
+                        Content = new FontIcon
+                        {
+                            FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                            Glyph = "\uE711",
+                            FontSize = 9,
+                            Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                                Windows.UI.Color.FromArgb(255, 180, 180, 180))
+                        }
+                    };
+                    var capturedAttachment = attachment;
+                    removeBtn.Click += async (_, _) =>
+                    {
+                        _pendingImages.Remove(capturedAttachment);
+                        await RefreshAttachmentsStripAsync();
+                    };
+
+                    var chipContent = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal,
+                        Spacing = 6,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Children =
+                        {
+                            thumb,
+                            new TextBlock
+                            {
+                                Text = attachment.FileName,
+                                FontSize = 11,
+                                Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                                    Windows.UI.Color.FromArgb(255, 220, 220, 220)),
+                                VerticalAlignment = VerticalAlignment.Center,
+                                MaxWidth = 110,
+                                TextTrimming = TextTrimming.CharacterEllipsis
+                            },
+                            removeBtn
+                        }
+                    };
+
+                    AiAttachmentsStrip.Children.Add(new Border
+                    {
+                        Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                            Windows.UI.Color.FromArgb(255, 30, 30, 32)),
+                        BorderBrush = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                            Windows.UI.Color.FromArgb(255, 62, 62, 66)),
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(5),
+                        Padding = new Thickness(4)
+                    ,
+                        Child = chipContent
+                    });
+                }
+            }
+
             private async void AiPromptBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
             {
+                if (e.Key == VirtualKey.V)
+                {
+                    var ctrlDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+                        .HasFlag(CoreVirtualKeyStates.Down);
+                    var altDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
+                        .HasFlag(CoreVirtualKeyStates.Down);
+                    if (ctrlDown && !altDown)
+                    {
+                        try
+                        {
+                            var content = Clipboard.GetContent();
+                            var hasBitmap = content.Contains(StandardDataFormats.Bitmap);
+                            var hasImageFiles = false;
+                            if (!hasBitmap && content.Contains(StandardDataFormats.StorageItems))
+                            {
+                                var items = await content.GetStorageItemsAsync();
+                                hasImageFiles = items.Any(item =>
+                                    item is IStorageFile f && GetImageMimeType(f.Name) is not null);
+                            }
+                            if (hasBitmap || hasImageFiles)
+                            {
+                                e.Handled = true;
+                                await TryAttachClipboardImageAsync();
+                                return;
+                            }
+                        }
+                        catch
+                        {
+                            // Fall back to default paste behavior if clipboard cannot be inspected.
+                        }
+                    }
+                }
+
                 if (e.Key != VirtualKey.Enter)
                 {
                     return;
@@ -1400,8 +1691,8 @@ public sealed partial class MainWindow : Window
                 await EnsureApiKeyLoadedAsync();
                 var workspacePath = _workspacePath;
                 var conversationId = _conversationId;
-                var prompt = AiPromptBox.Text.Trim();
-                if (_aiBusy || prompt.Length == 0)
+                var rawPrompt = AiPromptBox.Text.Trim();
+                if (_aiBusy || (rawPrompt.Length == 0 && _pendingImages.Count == 0))
                 {
                     return;
                 }
@@ -1415,8 +1706,17 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
+                var prompt = rawPrompt.Length > 0 ? rawPrompt : "Please inspect the attached image(s).";
+                var attachedImages = _pendingImages.ToArray();
+                _pendingImages.Clear();
+                await RefreshAttachmentsStripAsync();
+
+                var displayEntry = attachedImages.Length > 0
+                    ? $"{prompt}\n\n[Attached: {string.Join(", ", attachedImages.Select(i => i.FileName))}]"
+                    : prompt;
+
                 AiPromptBox.Text = string.Empty;
-                AddAiChatEntry("You", prompt);
+                AddAiChatEntry("You", displayEntry);
                 SetAiLiveActivity("Thinking...");
                 RequestChatScrollToBottom(force: true);
                 _aiBusy = true;
@@ -1452,7 +1752,8 @@ public sealed partial class MainWindow : Window
                             workingContext,
                             progress,
                             ct,
-                            dirtyPaths);
+                            dirtyPaths,
+                            attachedImages);
                         SetAiLiveActivity(null);
                         foreach (var response in result.AssistantMessages)
                         {
@@ -1526,7 +1827,7 @@ public sealed partial class MainWindow : Window
                         // Standalone chat mode when no workspace folder is open yet
                         AiUsageText.Text = "Thinking...";
                         SetAiLiveActivity("Thinking...");
-                        var standaloneMessages = BuildStandaloneChatMessages();
+                        var standaloneMessages = BuildStandaloneChatMessages(attachedImages);
                         var completion = await _nvidiaClient.CompleteAsync(
                             _aiSettings,
                             standaloneMessages,
@@ -1563,7 +1864,7 @@ public sealed partial class MainWindow : Window
                 }
             }
 
-            private IReadOnlyList<AiMessage> BuildStandaloneChatMessages()
+            private IReadOnlyList<AiMessage> BuildStandaloneChatMessages(IReadOnlyList<AiImageAttachment>? activeImages = null)
             {
                 var systemPrompt = "You are AIIDE, a concise coding assistant. No workspace folder is currently open, so answer directly without invoking workspace file tools.";
                 if (TabList.SelectedItem is EditorTab activeTab)
@@ -1585,6 +1886,10 @@ public sealed partial class MainWindow : Window
                     {
                         list.Add(new AiMessage("assistant", entry.Content));
                     }
+                }
+                if (activeImages is { Count: > 0 } && list.Count > 1 && list[^1].Role == "user")
+                {
+                    list[^1] = list[^1] with { Images = activeImages };
                 }
                 return list;
             }

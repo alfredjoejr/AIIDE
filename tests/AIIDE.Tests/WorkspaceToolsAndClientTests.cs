@@ -207,4 +207,30 @@ public sealed class WorkspaceToolsAndClientTests
             Assert.Equal("Fallback reasoning text", NvidiaChatClient.ExtractMessageContent(doc.RootElement));
         }
     }
+
+    [Fact]
+    public void NvidiaChatClient_BuildMessagesSerializesMultimodalImageUrlParts()
+    {
+        var messages = new List<AiMessage>
+        {
+            new("system", "You are helpful."),
+            new("user", "Inspect this UI bug", Images:
+            [
+                new AiImageAttachment("bug.png", "image/png", "data:image/png;base64,iVBORw0KGgo=", 16)
+            ])
+        };
+
+        var json = NvidiaChatClient.BuildMessages(messages).ToJsonString();
+        using var doc = JsonDocument.Parse(json);
+        var arr = doc.RootElement;
+
+        Assert.Equal("You are helpful.", arr[0].GetProperty("content").GetString());
+
+        var userContent = arr[1].GetProperty("content");
+        Assert.Equal(JsonValueKind.Array, userContent.ValueKind);
+        Assert.Equal("text", userContent[0].GetProperty("type").GetString());
+        Assert.Equal("Inspect this UI bug", userContent[0].GetProperty("text").GetString());
+        Assert.Equal("image_url", userContent[1].GetProperty("type").GetString());
+        Assert.Equal("data:image/png;base64,iVBORw0KGgo=", userContent[1].GetProperty("image_url").GetProperty("url").GetString());
+    }
 }

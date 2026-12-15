@@ -41,17 +41,31 @@ public sealed partial class MainWindow : Window
                 Directory.Exists(_aiSettings.LastWorkspacePath))
             {
                 _pendingTerminalDirectory = _aiSettings.LastWorkspacePath;
-                await OpenWorkspaceFolderAsync(
-                    _aiSettings.LastWorkspacePath,
-                    promptOnUnsaved: false,
-                    persistWorkspace: false,
-                    isStartupRestore: true);
             }
         }
         catch (Exception exception)
         {
             SetStatus($"AI storage could not start: {exception.Message}");
             AiUsageText.Text = "AI storage unavailable";
+        }
+    }
+
+    private async Task RestoreLastWorkspaceOnStartupAsync()
+    {
+        await _aiInitialization;
+        if (!_aiStorageReady || !string.IsNullOrWhiteSpace(_workspacePath))
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_aiSettings.LastWorkspacePath) &&
+            Directory.Exists(_aiSettings.LastWorkspacePath))
+        {
+            await OpenWorkspaceFolderAsync(
+                _aiSettings.LastWorkspacePath,
+                promptOnUnsaved: false,
+                persistWorkspace: false,
+                isStartupRestore: true);
         }
     }
 
@@ -131,7 +145,10 @@ public sealed partial class MainWindow : Window
 
     private async Task LoadProjectAiAsync(string workspacePath)
     {
-        await _aiInitialization;
+        if (!_aiInitialization.IsCompleted)
+        {
+            await _aiInitialization;
+        }
         if (!_aiStorageReady)
         {
             return;

@@ -49,6 +49,7 @@ public sealed partial class MainWindow : Window
         InitializeShell();
         InitializeEditor();
         InitializeTerminal();
+        _ = RestoreLastWorkspaceOnStartupAsync();
     }
 
     private async void InitializeEditor()

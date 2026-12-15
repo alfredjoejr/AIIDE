@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <PlatformTarget Condition="'$(PlatformTarget)' == '' or '$(PlatformTarget)' == 'AnyCPU' or '$(PlatformTarget)' == 'Any CPU'">$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())</PlatformTarget>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Include="AIIDE.Agent" />
+    <Using Include="AIIDE.Configuration" />
+    <Using Include="AIIDE.Memory" />
+    <Using Include="AIIDE.Models" />
+    <Using Include="AIIDE.Terminal" />
+    <Using Include="AIIDE.Workspace" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.16" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\src\AIIDE\Models\AiModels.cs" Link="Source\Models\AiModels.cs" />
+    <Compile Include="..\..\src\AIIDE\Configuration\AiSettingsStore.cs" Link="Source\Configuration\AiSettingsStore.cs" />
+    <Compile Include="..\..\src\AIIDE\Workspace\WorkspaceIdentity.cs" Link="Source\Workspace\WorkspaceIdentity.cs" />
+    <Compile Include="..\..\src\AIIDE\Workspace\WorkspaceTools.cs" Link="Source\Workspace\WorkspaceTools.cs" />
+    <Compile Include="..\..\src\AIIDE\Memory\ProjectRulesLoader.cs" Link="Source\Memory\ProjectRulesLoader.cs" />
+    <Compile Include="..\..\src\AIIDE\Memory\AiMemoryStore.cs" Link="Source\Memory\AiMemoryStore.cs" />
+    <Compile Include="..\..\src\AIIDE\Memory\SupabaseMemoryClient.cs" Link="Source\Memory\SupabaseMemoryClient.cs" />
+    <Compile Include="..\..\src\AIIDE\Agent\NvidiaChatClient.cs" Link="Source\Agent\NvidiaChatClient.cs" />
+    <Compile Include="..\..\src\AIIDE\Agent\AiCodingAgent.cs" Link="Source\Agent\AiCodingAgent.cs" />
+    <Compile Include="..\..\src\AIIDE\Terminal\ConPtyTerminalSession.cs" Link="Source\Terminal\ConPtyTerminalSession.cs" />
+  </ItemGroup>
+</Project>

@@ -104,8 +104,13 @@ public sealed class WorkspaceTools
                 cancellationToken),
             "propose_file_edit" => await ProposeEditAsync(
                 GetRequiredString(root, "path"),
-                GetRequiredString(root, "content"),
+                GetRequiredStringAllowEmpty(root, "content"),
                 GetRequiredString(root, "summary"),
+                cancellationToken),
+            "delete_workspace_file" => await DeletePathAsync(
+                GetRequiredString(root, "path"),
+                GetRequiredString(root, "summary"),
+                GetOptionalBool(root, "recursive") ?? false,
                 cancellationToken),
             "save_semantic_memory" or
             "search_memory" or
@@ -132,6 +137,32 @@ public sealed class WorkspaceTools
     private async Task WriteEditToDiskAsync(PendingFileEdit edit, CancellationToken cancellationToken)
     {
         var target = ResolvePath(edit.RelativePath, allowRoot: false);
+        if (edit.IsDelete)
+        {
+            if (edit.IsDirectory)
+            {
+                if (!Directory.Exists(target))
+                {
+                    throw new DirectoryNotFoundException($"Directory '{edit.RelativePath}' no longer exists.");
+                }
+                ValidateDirectorySafeToDelete(target, edit.RelativePath, allowNonEmpty: true);
+                Directory.Delete(target, recursive: true);
+                return;
+            }
+
+            if (!File.Exists(target))
+            {
+                throw new FileNotFoundException($"File '{edit.RelativePath}' no longer exists.");
+            }
+            if (edit.OriginalSha256 is not null)
+            {
+                var currentBytes = await File.ReadAllBytesAsync(target, cancellationToken);
+                EnsureOriginalUnchanged(edit, currentBytes);
+            }
+            File.Delete(target);
+            return;
+        }
+
         var newBytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(edit.NewContent);
         if (newBytes.Length > MaxProposedFileBytes)
         {
@@ -583,6 +614,144 @@ public sealed class WorkspaceTools
         });
     }
 
+    private async Task<string> DeletePathAsync(
+        string relativePath,
+        string summary,
+        bool recursive,
+        CancellationToken cancellationToken)
+    {
+        if (PendingEdit is not null)
+        {
+            throw new InvalidOperationException("A file edit is already waiting for user review.");
+        }
+
+        var path = ResolvePath(relativePath, allowRoot: false);
+        if (IsSensitiveFile(path))
+        {
+            throw new InvalidOperationException("Workspace tools do not delete credential or private-key files.");
+        }
+
+        var isFile = File.Exists(path);
+        var isDir = !isFile && Directory.Exists(path);
+        if (!isFile && !isDir)
+        {
+            throw new FileNotFoundException($"Workspace path '{relativePath}' does not exist.");
+        }
+
+        string? originalContent;
+        string? originalHash = null;
+        if (isDir)
+        {
+            ValidateDirectorySafeToDelete(path, relativePath, allowNonEmpty: recursive);
+            originalContent = $"[Directory: {Path.GetRelativePath(_rootPath, path).Replace('\\', '/')}]";
+        }
+        else
+        {
+            var originalBytes = await File.ReadAllBytesAsync(path, cancellationToken);
+            originalHash = Convert.ToHexString(SHA256.HashData(originalBytes));
+            if (originalBytes.Length <= MaxTextFileBytes)
+            {
+                try
+                {
+                    originalContent = DecodeTextFile(originalBytes);
+                }
+                catch (InvalidOperationException)
+                {
+                    originalContent = $"[Binary file: {originalBytes.Length:N0} bytes]";
+                }
+            }
+            else
+            {
+                originalContent = $"[Large file: {originalBytes.Length:N0} bytes]";
+            }
+        }
+
+        var relative = Path.GetRelativePath(_rootPath, path).Replace('\\', '/');
+        var edit = new PendingFileEdit(
+            relative,
+            path,
+            summary,
+            originalContent,
+            originalHash,
+            string.Empty,
+            IsDelete: true,
+            IsDirectory: isDir);
+
+        var dirPrefix = path + Path.DirectorySeparatorChar;
+        var isDirtyInEditor = DirtyOpenFilePaths is not null &&
+            (DirtyOpenFilePaths.Contains(path) ||
+             (isDir && DirtyOpenFilePaths.Any(d => d.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase))));
+
+        if (AutoApplyEdits && !isDirtyInEditor)
+        {
+            await WriteEditToDiskAsync(edit, cancellationToken);
+            InvalidateIndex();
+            _autoAppliedEdits.Add(edit);
+            return JsonSerializer.Serialize(new
+            {
+                status = "deleted",
+                path = relative,
+                summary,
+                message = "Auto (Turbo) mode: deleted directly from disk."
+            });
+        }
+
+        PendingEdit = edit;
+        return JsonSerializer.Serialize(new
+        {
+            status = "pending_review",
+            action = "delete",
+            path = relative,
+            summary,
+            message = isDirtyInEditor
+                ? "Target has unsaved editor changes, so deletion was staged for manual review."
+                : "Deletion has not been applied yet. The user must review and confirm it in AIIDE."
+        });
+    }
+
+    private static void ValidateDirectorySafeToDelete(string directoryPath, string relativePath, bool allowNonEmpty)
+    {
+        RejectReparsePoint(directoryPath);
+        if (!allowNonEmpty && Directory.EnumerateFileSystemEntries(directoryPath).Any())
+        {
+            throw new InvalidOperationException(
+                $"Directory '{relativePath}' is not empty. Set recursive=true to delete it and its contents.");
+        }
+
+        const int maxEntries = 500;
+        var count = 0;
+        var queue = new Queue<string>();
+        queue.Enqueue(directoryPath);
+        while (queue.Count > 0)
+        {
+            var current = queue.Dequeue();
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            {
+                count++;
+                if (count > maxEntries)
+                {
+                    throw new InvalidOperationException(
+                        $"Directory '{relativePath}' contains more than {maxEntries} items; refusing recursive delete.");
+                }
+                RejectReparsePoint(entry);
+                if (Directory.Exists(entry))
+                {
+                    if (ExcludedDirectories.Contains(Path.GetFileName(entry)))
+                    {
+                        throw new InvalidOperationException(
+                            "Workspace tools do not delete protected or dependency directories.");
+                    }
+                    queue.Enqueue(entry);
+                }
+                else if (IsSensitiveFile(entry))
+                {
+                    throw new InvalidOperationException(
+                        "Workspace tools do not delete credential or private-key files.");
+                }
+            }
+        }
+    }
+
     private string ResolvePath(string relativePath, bool allowRoot)
     {
         if (Path.IsPathRooted(relativePath))
@@ -720,12 +889,36 @@ public sealed class WorkspaceTools
         return property.GetString()!;
     }
 
+    private static string GetRequiredStringAllowEmpty(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property) ||
+            property.ValueKind != JsonValueKind.String)
+        {
+            throw new InvalidOperationException($"Tool argument '{propertyName}' is required.");
+        }
+        return property.GetString() ?? string.Empty;
+    }
+
     private static string? GetOptionalString(JsonElement root, string propertyName)
     {
         return root.TryGetProperty(propertyName, out var property) &&
                property.ValueKind == JsonValueKind.String
             ? property.GetString()
             : null;
+    }
+
+    private static bool? GetOptionalBool(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out var property))
+        {
+            return null;
+        }
+        return property.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => null
+        };
     }
 
     private static int? GetOptionalInt(JsonElement root, string propertyName)

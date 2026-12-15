@@ -1,0 +1,99 @@
+name: Release Windows x64
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semantic version (e.g. 0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-win-x64:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and tag
+        shell: pwsh
+        run: |
+          $raw = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.version }}" } else { "${{ github.ref_name }}" }
+          $raw = $raw.Trim()
+          if ($raw.StartsWith("v", [System.StringComparison]::OrdinalIgnoreCase)) {
+              $version = $raw.Substring(1)
+          } else {
+              $version = $raw
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+([\-+][0-9A-Za-z\.-]+)?$') {
+              throw "Invalid semantic version '$version'. Expected format X.Y.Z (for example 0.1.0)."
+          }
+          $tag = "v$version"
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install web asset dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Copy Monaco and xterm assets
+        run: npm run copy:monaco
+
+      - name: Build and run xUnit tests
+        run: |
+          dotnet build AIIDE.sln -c Release -v minimal
+          dotnet test tests/AIIDE.Tests/AIIDE.Tests.csproj -c Release --no-build --verbosity normal
+
+      - name: Publish self-contained Windows x64 app
+        shell: pwsh
+        run: |
+          dotnet publish src/AIIDE/AIIDE.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PlatformTarget=x64 `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:Version=$env:VERSION `
+            -p:InformationalVersion=$env:VERSION `
+            -o publish/AIIDE
+
+      - name: Package zip and SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipPath = "dist/AIIDE-$env:TAG-win-x64.zip"
+          Compress-Archive -Path "publish/AIIDE/*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  AIIDE-$env:TAG-win-x64.zip" | Set-Content -Path "$zipPath.sha256" -Encoding Ascii
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AIIDE-win-x64
+          path: dist/*
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $zip = "dist/AIIDE-$env:TAG-win-x64.zip"
+          $sha = "$zip.sha256"
+          gh release create $env:TAG $zip $sha --title "AIIDE $env:TAG" --generate-notes

@@ -69,7 +69,7 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "propose_file_edit",
-              "description": "Propose a complete replacement for one workspace text file. This only creates a reviewable proposal; it never writes the file.",
+              "description": "Propose creating or replacing a workspace text file. Do not use this to delete files; call delete_workspace_file instead.",
               "parameters": {
                 "type": "object",
                 "properties": {
@@ -78,6 +78,23 @@ public sealed class NvidiaChatClient
                   "summary": { "type": "string", "description": "Short explanation of the proposed change." }
                 },
                 "required": ["path", "content", "summary"],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "delete_workspace_file",
+              "description": "Delete a file (or a subdirectory when recursive is true) from the current workspace. Always use this tool instead of emptying a file when the user asks to delete or remove files.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path": { "type": "string", "description": "Workspace-relative file or directory path to delete." },
+                  "summary": { "type": "string", "description": "Short explanation of why this file or directory is being deleted." },
+                  "recursive": { "type": "boolean", "description": "Optional; set true to delete a non-empty directory and its contents." }
+                },
+                "required": ["path", "summary"],
                 "additionalProperties": false
               }
             }

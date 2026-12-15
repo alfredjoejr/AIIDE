@@ -11,6 +11,9 @@ namespace AIIDE.Views;
 public sealed partial class MainWindow : Window
 {
     private CancellationTokenSource? _aiTurnCts;
+    private bool _stickChatToBottom = true;
+    private bool _forceScrollToBottomPending;
+    private bool _programmaticChatScroll;
 
     private async Task InitializeAiAsync()
     {
@@ -167,6 +170,7 @@ public sealed partial class MainWindow : Window
             await RefreshAiUsageAsync();
             UpdateAiEmptyState();
             UpdateModelStatusText();
+            RequestChatScrollToBottom(force: true);
             if (_aiSettings.HasSupabaseSession)
             {
                 _ = SyncWorkspaceSilentlyAsync(workspacePath);
@@ -1396,6 +1400,8 @@ public sealed partial class MainWindow : Window
 
                 AiPromptBox.Text = string.Empty;
                 AddAiChatEntry("You", prompt);
+                SetAiLiveActivity("Thinking...");
+                RequestChatScrollToBottom(force: true);
                 _aiBusy = true;
                 _aiTurnCts?.Dispose();
                 _aiTurnCts = new CancellationTokenSource();
@@ -1415,7 +1421,11 @@ public sealed partial class MainWindow : Window
                             .Where(t => t.IsDirty)
                             .Select(t => Path.GetFullPath(t.Path))
                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                        var progress = new Progress<string>(status => AiUsageText.Text = status);
+                        var progress = new Progress<string>(status =>
+                        {
+                            AiUsageText.Text = status;
+                            SetAiLiveActivity(status);
+                        });
                         var result = await _aiAgent.SendAsync(
                             _aiSettings,
                             workspacePath,
@@ -1426,6 +1436,7 @@ public sealed partial class MainWindow : Window
                             progress,
                             ct,
                             dirtyPaths);
+                        SetAiLiveActivity(null);
                         foreach (var response in result.AssistantMessages)
                         {
                             AddAiChatEntry("AIIDE", response);
@@ -1437,6 +1448,19 @@ public sealed partial class MainWindow : Window
                             var updatedAnyOpenTab = false;
                             foreach (var edit in result.AutoAppliedEdits)
                             {
+                                if (edit.IsDelete)
+                                {
+                                    CloseTabsForDeletedPath(edit.FullPath, edit.IsDirectory);
+                                    await RecordEpisodicTraceAsync(
+                                        workspacePath,
+                                        "file_auto_deleted",
+                                        $"Auto-deleted {edit.RelativePath}: {edit.Summary}",
+                                        whatFailed: null,
+                                        whatFixedIt: null,
+                                        relatedFiles: [edit.RelativePath]);
+                                    continue;
+                                }
+
                                 var openTab = _tabs.FirstOrDefault(tab =>
                                     string.Equals(tab.Path, edit.FullPath, StringComparison.OrdinalIgnoreCase));
                                 if (openTab is not null && !openTab.IsDirty && File.Exists(edit.FullPath))
@@ -1457,16 +1481,19 @@ public sealed partial class MainWindow : Window
                                     relatedFiles: [edit.RelativePath]);
                             }
 
-                            if (!updatedAnyOpenTab && (_tabs.Count == 0 || !result.AutoAppliedEdits.Any(e =>
+                            var lastWritten = result.AutoAppliedEdits.LastOrDefault(e => !e.IsDelete);
+                            if (lastWritten is not null &&
+                                !updatedAnyOpenTab &&
+                                (_tabs.Count == 0 || !result.AutoAppliedEdits.Any(e =>
+                                    !e.IsDelete &&
                                     _tabs.Any(t => string.Equals(t.Path, e.FullPath, StringComparison.OrdinalIgnoreCase)))))
                             {
-                                var lastEdit = result.AutoAppliedEdits[^1];
-                                if (File.Exists(lastEdit.FullPath))
+                                if (File.Exists(lastWritten.FullPath))
                                 {
-                                    await OpenFileAsync(lastEdit.FullPath);
+                                    await OpenFileAsync(lastWritten.FullPath);
                                 }
                             }
-                            SetStatus($"Auto-applied {result.AutoAppliedEdits.Count} file edit(s).");
+                            SetStatus($"Auto-applied {result.AutoAppliedEdits.Count} change(s).");
                         }
 
                         UpdatePendingEditUi(result.PendingEdit);
@@ -1481,12 +1508,14 @@ public sealed partial class MainWindow : Window
                     {
                         // Standalone chat mode when no workspace folder is open yet
                         AiUsageText.Text = "Thinking...";
+                        SetAiLiveActivity("Thinking...");
                         var standaloneMessages = BuildStandaloneChatMessages();
                         var completion = await _nvidiaClient.CompleteAsync(
                             _aiSettings,
                             standaloneMessages,
                             includeTools: false,
                             ct);
+                        SetAiLiveActivity(null);
                         var reply = string.IsNullOrWhiteSpace(completion.Content)
                             ? "The model returned no text. Check the endpoint/model settings and try again."
                             : completion.Content;
@@ -1497,19 +1526,23 @@ public sealed partial class MainWindow : Window
                 }
                 catch (OperationCanceledException)
                 {
+                    SetAiLiveActivity(null);
                     AddAiChatEntry("System", "Request cancelled.");
                     AiUsageText.Text = "Cancelled";
                 }
                 catch (Exception exception)
                 {
+                    SetAiLiveActivity(null);
                     AddAiChatEntry("AIIDE", $"Request failed: {exception.Message}");
                     SetStatus($"AI request failed: {exception.Message}");
                 }
                 finally
                 {
+                    SetAiLiveActivity(null);
                     _aiBusy = false;
                     AiSendButtonIcon.Glyph = "\uE724";
                     ToolTipService.SetToolTip(AiSendButton, "Send (Enter)");
+                    RequestChatScrollToBottom(force: false);
                 }
             }
 
@@ -1542,10 +1575,93 @@ public sealed partial class MainWindow : Window
             private void AddAiChatEntry(string role, string content)
             {
                 _aiMessages.Add(new AiChatEntry(role, content));
-                DispatcherQueue.TryEnqueue(() => AiChatScroll.ChangeView(
-                    horizontalOffset: null,
-                    verticalOffset: AiChatScroll.ScrollableHeight,
-                    zoomFactor: null));
+                RequestChatScrollToBottom(force: true);
+            }
+
+            private void SetAiLiveActivity(string? statusText)
+            {
+                if (string.IsNullOrWhiteSpace(statusText))
+                {
+                    AiLiveProgressRing.IsActive = false;
+                    AiLiveActivityCard.Visibility = Visibility.Collapsed;
+                    UpdateAiEmptyState();
+                    return;
+                }
+
+                AiLiveActivityText.Text = statusText;
+                AiLiveProgressRing.IsActive = true;
+                AiLiveActivityCard.Visibility = Visibility.Visible;
+                AiEmptyStatePanel.Visibility = Visibility.Collapsed;
+                RequestChatScrollToBottom(force: false);
+            }
+
+            private void RequestChatScrollToBottom(bool force = true)
+            {
+                if (force)
+                {
+                    _stickChatToBottom = true;
+                    _forceScrollToBottomPending = true;
+                }
+                else if (!_stickChatToBottom && !_forceScrollToBottomPending)
+                {
+                    return;
+                }
+
+                DispatcherQueue.TryEnqueue(
+                    Microsoft.UI.Dispatching.DispatcherQueuePriority.Low,
+                    ScrollChatToBottomImmediate);
+            }
+
+            private void ScrollChatToBottomImmediate()
+            {
+                if (!_stickChatToBottom && !_forceScrollToBottomPending)
+                {
+                    return;
+                }
+
+                _programmaticChatScroll = true;
+                try
+                {
+                    AiChatScroll.UpdateLayout();
+                    AiChatScroll.ChangeView(
+                        horizontalOffset: null,
+                        verticalOffset: Math.Max(AiChatScroll.ScrollableHeight, AiChatContentPanel.ActualHeight),
+                        zoomFactor: null,
+                        disableAnimation: true);
+                }
+                finally
+                {
+                    _forceScrollToBottomPending = false;
+                    _programmaticChatScroll = false;
+                }
+            }
+
+            private void AiChatContentPanel_SizeChanged(object sender, SizeChangedEventArgs e)
+            {
+                if (Math.Abs(e.NewSize.Height - e.PreviousSize.Height) > 0.5 &&
+                    (_stickChatToBottom || _forceScrollToBottomPending))
+                {
+                    RequestChatScrollToBottom(force: _forceScrollToBottomPending);
+                }
+            }
+
+            private void AiChatScroll_SizeChanged(object sender, SizeChangedEventArgs e)
+            {
+                if (_stickChatToBottom && Math.Abs(e.NewSize.Height - e.PreviousSize.Height) > 0.5)
+                {
+                    RequestChatScrollToBottom(force: false);
+                }
+            }
+
+            private void AiChatScroll_ViewChanged(object? sender, ScrollViewerViewChangedEventArgs e)
+            {
+                if (_programmaticChatScroll || _forceScrollToBottomPending)
+                {
+                    return;
+                }
+
+                _stickChatToBottom = AiChatScroll.ScrollableHeight <= 0 ||
+                                     (AiChatScroll.ScrollableHeight - AiChatScroll.VerticalOffset) <= 48.0;
             }
 
             private WorkingMemoryContext BuildWorkingMemoryContext(string workspacePath)
@@ -1601,6 +1717,42 @@ public sealed partial class MainWindow : Window
                 AiUsageText.Text = usageText;
             }
 
+            private void CloseTabsForDeletedPath(string fullPath, bool isDirectory)
+            {
+                var dirPrefix = fullPath + Path.DirectorySeparatorChar;
+                var toRemove = _tabs
+                    .Where(tab => string.Equals(tab.Path, fullPath, StringComparison.OrdinalIgnoreCase) ||
+                                  (isDirectory && tab.Path.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase)))
+                    .ToList();
+                if (toRemove.Count == 0)
+                {
+                    return;
+                }
+
+                foreach (var tab in toRemove)
+                {
+                    _tabs.Remove(tab);
+                    if (_editorReady)
+                    {
+                        PostEditorMessage(new { type = "close", path = tab.Path });
+                    }
+                }
+
+                if (_tabs.Count > 0)
+                {
+                    if (TabList.SelectedItem is not EditorTab)
+                    {
+                        TabList.SelectedItem = _tabs[^1];
+                    }
+                }
+                else
+                {
+                    MenuSave.IsEnabled = false;
+                    UpdateEditorStatus(null);
+                    UpdateWelcomeVisibility();
+                }
+            }
+
             private void UpdatePendingEditUi(PendingFileEdit? edit)
             {
                 if (edit is null)
@@ -1609,8 +1761,11 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
-                PendingEditLabel.Text = $"{edit.RelativePath}\n{edit.Summary}";
+                PendingEditLabel.Text = edit.IsDelete
+                    ? $"Delete {(edit.IsDirectory ? "folder" : "file")}: {edit.RelativePath}\n{edit.Summary}"
+                    : $"{edit.RelativePath}\n{edit.Summary}";
                 PendingEditPanel.Visibility = Visibility.Visible;
+                RequestChatScrollToBottom(force: false);
             }
 
             private async void ReviewPendingEditButton_Click(object sender, RoutedEventArgs e)
@@ -1622,11 +1777,14 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
-                var existingTab = _tabs.FirstOrDefault(tab =>
-                    string.Equals(tab.Path, edit.FullPath, StringComparison.OrdinalIgnoreCase));
-                if (existingTab?.IsDirty == true)
+                var dirPrefix = edit.FullPath + Path.DirectorySeparatorChar;
+                var existingDirtyTab = _tabs.FirstOrDefault(tab =>
+                    tab.IsDirty &&
+                    (string.Equals(tab.Path, edit.FullPath, StringComparison.OrdinalIgnoreCase) ||
+                     (edit.IsDirectory && tab.Path.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase))));
+                if (existingDirtyTab is not null)
                 {
-                    SetStatus($"Save or discard your unsaved edits to {edit.RelativePath} before applying the AI proposal.");
+                    SetStatus($"Save or discard your unsaved edits to {existingDirtyTab.Name} before applying the AI proposal.");
                     return;
                 }
 
@@ -1639,35 +1797,67 @@ public sealed partial class MainWindow : Window
                     FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Code"),
                     Height = 140
                 };
-                var proposedBox = new TextBox
+                ContentDialog dialog;
+                if (edit.IsDelete)
                 {
-                    Text = edit.NewContent,
-                    IsReadOnly = true,
-                    AcceptsReturn = true,
-                    TextWrapping = TextWrapping.NoWrap,
-                    FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Code"),
-                    Height = 180
-                };
-                var dialog = new ContentDialog
-                {
-                    Title = $"Review change \u00B7 {edit.RelativePath}",
-                    PrimaryButtonText = "Apply",
-                    CloseButtonText = "Keep Pending",
-                    DefaultButton = ContentDialogButton.Close,
-                    XamlRoot = RootGrid.XamlRoot,
-                    Content = new StackPanel
+                    dialog = new ContentDialog
                     {
-                        Spacing = 8,
-                        Children =
+                        Title = $"Review deletion \u00B7 {edit.RelativePath}",
+                        PrimaryButtonText = "Delete",
+                        CloseButtonText = "Keep Pending",
+                        DefaultButton = ContentDialogButton.Close,
+                        XamlRoot = RootGrid.XamlRoot,
+                        Content = new StackPanel
                         {
-                            new TextBlock { Text = edit.Summary, TextWrapping = TextWrapping.Wrap },
-                            new TextBlock { Text = "Current file" },
-                            originalBox,
-                            new TextBlock { Text = "Proposed file" },
-                            proposedBox
+                            Spacing = 8,
+                            Children =
+                            {
+                                new TextBlock { Text = edit.Summary, TextWrapping = TextWrapping.Wrap },
+                                new TextBlock
+                                {
+                                    Text = "This item will be permanently deleted from the workspace.",
+                                    TextWrapping = TextWrapping.Wrap,
+                                    Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                                        Windows.UI.Color.FromArgb(255, 244, 135, 113))
+                                },
+                                new TextBlock { Text = "Current contents" },
+                                originalBox
+                            }
                         }
-                    }
-                };
+                    };
+                }
+                else
+                {
+                    var proposedBox = new TextBox
+                    {
+                        Text = edit.NewContent,
+                        IsReadOnly = true,
+                        AcceptsReturn = true,
+                        TextWrapping = TextWrapping.NoWrap,
+                        FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Cascadia Code"),
+                        Height = 180
+                    };
+                    dialog = new ContentDialog
+                    {
+                        Title = $"Review change \u00B7 {edit.RelativePath}",
+                        PrimaryButtonText = "Apply",
+                        CloseButtonText = "Keep Pending",
+                        DefaultButton = ContentDialogButton.Close,
+                        XamlRoot = RootGrid.XamlRoot,
+                        Content = new StackPanel
+                        {
+                            Spacing = 8,
+                            Children =
+                            {
+                                new TextBlock { Text = edit.Summary, TextWrapping = TextWrapping.Wrap },
+                                new TextBlock { Text = "Current file" },
+                                originalBox,
+                                new TextBlock { Text = "Proposed file" },
+                                proposedBox
+                            }
+                        }
+                    };
+                }
 
                 if (await dialog.ShowAsync() != ContentDialogResult.Primary)
                 {
@@ -1680,18 +1870,25 @@ public sealed partial class MainWindow : Window
                     UpdatePendingEditUi(null);
                     RefreshWorkspaceTree();
 
-                    var openTab = _tabs.FirstOrDefault(tab =>
-                        string.Equals(tab.Path, edit.FullPath, StringComparison.OrdinalIgnoreCase));
-                    if (openTab is not null)
+                    if (edit.IsDelete)
                     {
-                        var content = await File.ReadAllTextAsync(edit.FullPath);
-                        openTab.Content = content;
-                        openTab.IsDirty = false;
-                        PostEditorMessage(new { type = "replace", path = openTab.Path, content });
+                        CloseTabsForDeletedPath(edit.FullPath, edit.IsDirectory);
                     }
                     else
                     {
-                        await OpenFileAsync(edit.FullPath);
+                        var openTab = _tabs.FirstOrDefault(tab =>
+                            string.Equals(tab.Path, edit.FullPath, StringComparison.OrdinalIgnoreCase));
+                        if (openTab is not null)
+                        {
+                            var content = await File.ReadAllTextAsync(edit.FullPath);
+                            openTab.Content = content;
+                            openTab.IsDirty = false;
+                            PostEditorMessage(new { type = "replace", path = openTab.Path, content });
+                        }
+                        else
+                        {
+                            await OpenFileAsync(edit.FullPath);
+                        }
                     }
 
                     if (!string.IsNullOrWhiteSpace(_workspacePath))
@@ -1702,21 +1899,27 @@ public sealed partial class MainWindow : Window
                         }
                         catch (Exception exception)
                         {
-                            SetStatus($"The edit was applied, but its saved review record could not be cleared: {exception.Message}");
+                            SetStatus($"The change was applied, but its saved review record could not be cleared: {exception.Message}");
                             return;
                         }
 
                         await RecordEpisodicTraceAsync(
                             _workspacePath,
-                            "edit_applied",
-                            $"Applied AI edit to {edit.RelativePath}: {edit.Summary}",
+                            edit.IsDelete ? "file_deleted" : "edit_applied",
+                            edit.IsDelete
+                                ? $"Deleted {edit.RelativePath}: {edit.Summary}"
+                                : $"Applied AI edit to {edit.RelativePath}: {edit.Summary}",
                             whatFailed: null,
                             whatFixedIt: null,
                             relatedFiles: [edit.RelativePath]);
                     }
 
-                    AddAiChatEntry("AIIDE", $"Applied the reviewed change to {edit.RelativePath}.");
-                    SetStatus($"Applied AI proposal to {edit.RelativePath}");
+                    AddAiChatEntry("AIIDE", edit.IsDelete
+                        ? $"Deleted {edit.RelativePath}."
+                        : $"Applied the reviewed change to {edit.RelativePath}.");
+                    SetStatus(edit.IsDelete
+                        ? $"Deleted {edit.RelativePath}"
+                        : $"Applied AI proposal to {edit.RelativePath}");
                 }
                 catch (Exception exception)
                 {

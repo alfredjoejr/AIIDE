@@ -1,0 +1,210 @@
+using System.Text.Json;
+
+namespace AIIDE.Tests;
+
+public sealed class WorkspaceToolsAndClientTests
+{
+    [Fact]
+    public async Task WorkspaceTools_SymbolSearchAndRangedReadWork()
+    {
+        using var temp = new TempDirectoryScope();
+        await File.WriteAllTextAsync(
+            temp.SubPath("Service.cs"),
+            "namespace Demo;\n// mention HelperService\npublic sealed class HelperService\n{\n    public void Run() { }\n}\n");
+
+        var tools = new WorkspaceTools(temp.RootPath);
+
+        var searchJson = await tools.ExecuteAsync(
+            new AiToolCall("c1", "search_workspace", "{\"query\":\"HelperService\"}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(searchJson))
+        {
+            var results = doc.RootElement.GetProperty("results");
+            Assert.True(results.GetArrayLength() >= 2);
+            Assert.True(results[0].GetProperty("isSymbol").GetBoolean());
+            Assert.Equal(3, results[0].GetProperty("line").GetInt32());
+        }
+
+        var rangedJson = await tools.ExecuteAsync(
+            new AiToolCall("c2", "read_workspace_file", "{\"path\":\"Service.cs\",\"start_line\":3,\"end_line\":5}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(rangedJson))
+        {
+            Assert.Equal(3, doc.RootElement.GetProperty("startLine").GetInt32());
+            Assert.Equal(5, doc.RootElement.GetProperty("endLine").GetInt32());
+            Assert.Contains("HelperService", doc.RootElement.GetProperty("content").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task WorkspaceTools_BlocksPathTraversalAndSensitiveFiles()
+    {
+        using var temp = new TempDirectoryScope();
+        await File.WriteAllTextAsync(temp.SubPath(".env"), "SECRET=12345\n");
+        var tools = new WorkspaceTools(temp.RootPath);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tools.ExecuteAsync(
+            new AiToolCall("c1", "read_workspace_file", "{\"path\":\"../outside.txt\"}"),
+            CancellationToken.None));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tools.ExecuteAsync(
+            new AiToolCall("c2", "read_workspace_file", "{\"path\":\".env\"}"),
+            CancellationToken.None));
+    }
+
+    [Fact]
+    public void WorkspaceTools_InlineRelativePathValidationWorks()
+    {
+        using var temp = new TempDirectoryScope();
+
+        Assert.True(WorkspaceTools.TryValidateInlineRelativePath(
+            "sub/Main.cs", temp.RootPath, temp.RootPath, isDirectory: false, out var validNested, out _));
+        Assert.EndsWith(Path.Combine("sub", "Main.cs"), validNested, StringComparison.OrdinalIgnoreCase);
+
+        Assert.False(WorkspaceTools.TryValidateInlineRelativePath(
+            "../escape.cs", temp.RootPath, temp.RootPath, isDirectory: false, out _, out _));
+
+        Assert.False(WorkspaceTools.TryValidateInlineRelativePath(
+            "bad*name.cs", temp.RootPath, temp.RootPath, isDirectory: false, out _, out _));
+    }
+
+    [Fact]
+    public async Task WorkspaceTools_AutoTurboAppliesMultipleEditsAndProtectsDirtyTabs()
+    {
+        using var temp = new TempDirectoryScope();
+        await File.WriteAllTextAsync(temp.SubPath("Service.cs"), "public class Old { }\n");
+        var dirtyTarget = temp.SubPath("dirty.py");
+        await File.WriteAllTextAsync(dirtyTarget, "print('unsaved')\n");
+
+        var tools = new WorkspaceTools(temp.RootPath)
+        {
+            AutoApplyEdits = true,
+            DirtyOpenFilePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                Path.GetFullPath(dirtyTarget)
+            }
+        };
+
+        var existingJson = await tools.ExecuteAsync(
+            new AiToolCall("t1", "propose_file_edit", "{\"path\":\"Service.cs\",\"content\":\"public class Service { }\\n\",\"summary\":\"Auto edit Service.cs\"}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(existingJson))
+        {
+            Assert.Equal("applied", doc.RootElement.GetProperty("status").GetString());
+        }
+        Assert.Contains("public class Service", await File.ReadAllTextAsync(temp.SubPath("Service.cs")));
+
+        var nestedJson = await tools.ExecuteAsync(
+            new AiToolCall("t2", "propose_file_edit", "{\"path\":\"sub2/auto.py\",\"content\":\"print('turbo')\\n\",\"summary\":\"Create nested file\"}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(nestedJson))
+        {
+            Assert.Equal("applied", doc.RootElement.GetProperty("status").GetString());
+        }
+        Assert.True(File.Exists(temp.SubPath("sub2", "auto.py")));
+        Assert.Null(tools.PendingEdit);
+        Assert.Equal(2, tools.DrainAutoAppliedEdits().Count);
+
+        var dirtyFallbackJson = await tools.ExecuteAsync(
+            new AiToolCall("t3", "propose_file_edit", "{\"path\":\"dirty.py\",\"content\":\"print('overwritten')\\n\",\"summary\":\"Edit dirty file\"}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(dirtyFallbackJson))
+        {
+            Assert.Equal("pending_review", doc.RootElement.GetProperty("status").GetString());
+        }
+        Assert.NotNull(tools.PendingEdit);
+        Assert.Contains("unsaved", await File.ReadAllTextAsync(dirtyTarget));
+    }
+
+    [Fact]
+    public async Task WorkspaceTools_ProposeEditAllowsEmptyContent()
+    {
+        using var temp = new TempDirectoryScope();
+        var tools = new WorkspaceTools(temp.RootPath) { AutoApplyEdits = true };
+
+        var json = await tools.ExecuteAsync(
+            new AiToolCall("e1", "propose_file_edit", "{\"path\":\"pkg/__init__.py\",\"content\":\"\",\"summary\":\"Create empty package file\"}"),
+            CancellationToken.None);
+        using var doc = JsonDocument.Parse(json);
+
+        Assert.Equal("applied", doc.RootElement.GetProperty("status").GetString());
+        var createdPath = temp.SubPath("pkg", "__init__.py");
+        Assert.True(File.Exists(createdPath));
+        Assert.Equal(0, new FileInfo(createdPath).Length);
+    }
+
+    [Fact]
+    public async Task WorkspaceTools_DeleteFileWorksInReviewAndAutoModesAndEnforcesGuards()
+    {
+        using var temp = new TempDirectoryScope();
+        await File.WriteAllTextAsync(temp.SubPath(".env"), "SECRET=1\n");
+        var reviewTarget = temp.SubPath("remove-me.py");
+        await File.WriteAllTextAsync(reviewTarget, "print('bye')\n");
+        Directory.CreateDirectory(temp.SubPath("pkg"));
+        await File.WriteAllTextAsync(temp.SubPath("pkg", "__init__.py"), string.Empty);
+
+        var tools = new WorkspaceTools(temp.RootPath) { AutoApplyEdits = false };
+
+        var reviewJson = await tools.ExecuteAsync(
+            new AiToolCall("d1", "delete_workspace_file", "{\"path\":\"remove-me.py\",\"summary\":\"Delete unused file\"}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(reviewJson))
+        {
+            Assert.Equal("pending_review", doc.RootElement.GetProperty("status").GetString());
+        }
+        Assert.True(File.Exists(reviewTarget));
+        Assert.True(tools.PendingEdit is { IsDelete: true });
+
+        await tools.ApplyPendingEditAsync(tools.PendingEdit!, CancellationToken.None);
+        Assert.False(File.Exists(reviewTarget));
+        Assert.Null(tools.PendingEdit);
+
+        tools.AutoApplyEdits = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tools.ExecuteAsync(
+            new AiToolCall("d2", "delete_workspace_file", "{\"path\":\"pkg\",\"summary\":\"Should require recursive\"}"),
+            CancellationToken.None));
+
+        var autoDirJson = await tools.ExecuteAsync(
+            new AiToolCall("d3", "delete_workspace_file", "{\"path\":\"pkg\",\"summary\":\"Delete pkg folder\",\"recursive\":true}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(autoDirJson))
+        {
+            Assert.Equal("deleted", doc.RootElement.GetProperty("status").GetString());
+        }
+        Assert.False(Directory.Exists(temp.SubPath("pkg")));
+
+        var drained = tools.DrainAutoAppliedEdits();
+        Assert.Single(drained);
+        Assert.True(drained[0].IsDelete);
+        Assert.True(drained[0].IsDirectory);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => tools.ExecuteAsync(
+            new AiToolCall("d4", "delete_workspace_file", "{\"path\":\".env\",\"summary\":\"Block env deletion\"}"),
+            CancellationToken.None));
+        Assert.True(File.Exists(temp.SubPath(".env")));
+    }
+
+    [Fact]
+    public void NvidiaChatClient_ExtractMessageContentHandlesAllFormats()
+    {
+        using (var doc = JsonDocument.Parse("{\"content\":\"Hello Nemotron\"}"))
+        {
+            Assert.Equal("Hello Nemotron", NvidiaChatClient.ExtractMessageContent(doc.RootElement));
+        }
+
+        using (var doc = JsonDocument.Parse("{\"content\":[{\"type\":\"text\",\"text\":\"Part A \"},{\"type\":\"text\",\"text\":\"Part B\"}]}"))
+        {
+            Assert.Equal("Part A Part B", NvidiaChatClient.ExtractMessageContent(doc.RootElement));
+        }
+
+        using (var doc = JsonDocument.Parse("{\"content\":\"<think>internal reasoning</think>\\nFinal answer here.\"}"))
+        {
+            Assert.Equal("Final answer here.", NvidiaChatClient.ExtractMessageContent(doc.RootElement));
+        }
+
+        using (var doc = JsonDocument.Parse("{\"content\":null,\"reasoning_content\":\"Fallback reasoning text\"}"))
+        {
+            Assert.Equal("Fallback reasoning text", NvidiaChatClient.ExtractMessageContent(doc.RootElement));
+        }
+    }
+}

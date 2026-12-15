@@ -1,0 +1,193 @@
+namespace AIIDE.Tests;
+
+public sealed class MemoryAndSettingsTests
+{
+    [Fact]
+    public async Task WorkspaceIdentity_NormalizesHttpsAndSshGitRemotesIdentically()
+    {
+        using var temp = new TempDirectoryScope();
+        var repoHttps = temp.SubPath("repoHttps");
+        var repoSsh = temp.SubPath("repoSsh");
+        Directory.CreateDirectory(Path.Combine(repoHttps, ".git"));
+        Directory.CreateDirectory(Path.Combine(repoSsh, ".git"));
+
+        await File.WriteAllTextAsync(
+            Path.Combine(repoHttps, ".git", "config"),
+            "[remote \"origin\"]\n\turl = https://github.com/acme/sample-app.git\n");
+        await File.WriteAllTextAsync(
+            Path.Combine(repoSsh, ".git", "config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/sample-app\n");
+
+        var (keyHttps, nameHttps) = WorkspaceIdentity.Compute(repoHttps);
+        var (keySsh, _) = WorkspaceIdentity.Compute(repoSsh);
+
+        Assert.Equal(keyHttps, keySsh);
+        Assert.Equal("repoHttps", nameHttps);
+    }
+
+    [Fact]
+    public void WorkspaceIdentity_UsesDeterministicPathHashWithoutGit()
+    {
+        using var temp = new TempDirectoryScope();
+        var plainFolder = temp.SubPath("plainFolder");
+        Directory.CreateDirectory(plainFolder);
+
+        var (key1, name1) = WorkspaceIdentity.Compute(plainFolder);
+        var (key2, _) = WorkspaceIdentity.Compute(plainFolder);
+
+        Assert.Equal(key1, key2);
+        Assert.Equal("plainFolder", name1);
+    }
+
+    [Fact]
+    public async Task ProjectRulesLoader_LoadsAgentsMdAndDotRules()
+    {
+        using var temp = new TempDirectoryScope();
+        await File.WriteAllTextAsync(temp.SubPath("AGENTS.md"), "# Repo Rules\nAlways write tests.\n");
+        await File.WriteAllTextAsync(temp.SubPath(".rules"), "Use file-scoped namespaces.\n");
+
+        var rules = await ProjectRulesLoader.LoadAsync(temp.RootPath);
+
+        Assert.Equal(2, rules.Count);
+        Assert.Equal("AGENTS.md", rules[0].RelativePath);
+        Assert.Equal(".rules", rules[1].RelativePath);
+    }
+
+    [Fact]
+    public async Task AiMemoryStore_HybridSearchRanksLexicalAndVectorMatchFirst()
+    {
+        using var temp = new TempDirectoryScope();
+        var store = new AiMemoryStore(temp.SubPath("memory.db"));
+        await store.InitializeAsync();
+
+        var (workspaceKey, workspaceName) = WorkspaceIdentity.Compute(temp.RootPath);
+
+        var vecTarget = new float[1024];
+        vecTarget[0] = 1.0f;
+        vecTarget = NvidiaChatClient.NormalizeToTargetDimensions(vecTarget);
+
+        var vecOther = new float[1024];
+        vecOther[1] = 1.0f;
+        vecOther = NvidiaChatClient.NormalizeToTargetDimensions(vecOther);
+
+        await store.UpsertSemanticMemoryAsync(new SemanticMemoryEntry(
+            "mem-both", workspaceKey, workspaceName, "architecture",
+            "Hybrid RRF Retrieval Strategy",
+            "AIIDE uses SQLite FTS5 plus Supabase pgvector hybrid search.",
+            ["search", "architecture"], "deepseek-v4", "nv-embed", vecTarget,
+            DateTimeOffset.UtcNow, DirtySync: true));
+
+        await store.UpsertSemanticMemoryAsync(new SemanticMemoryEntry(
+            "mem-lexical-only", workspaceKey, workspaceName, "fact",
+            "Legacy Config Note",
+            "Older notes on search configuration.",
+            ["config"], "qwen-local", "nv-embed", vecOther,
+            DateTimeOffset.UtcNow.AddMinutes(-5), DirtySync: true));
+
+        await store.UpsertSemanticMemoryAsync(new SemanticMemoryEntry(
+            "mem-global", "global", "Global", "preference",
+            "User Editor Preference",
+            "Prefer concise diffs and minimal dependencies.",
+            ["prefs"], "kimi-k3.1-pro", "nv-embed", vecOther,
+            DateTimeOffset.UtcNow.AddMinutes(-10), DirtySync: true));
+
+        var hits = await store.HybridSearchSemanticMemoriesAsync(
+            workspaceKey, "Hybrid RRF pgvector", vecTarget, "nv-embed", matchCount: 5);
+
+        Assert.True(hits.Count >= 2);
+        Assert.Equal("mem-both", hits[0].ClientId);
+    }
+
+    [Fact]
+    public async Task AiMemoryStore_EpisodicAndCheckpointLifecycleWorks()
+    {
+        using var temp = new TempDirectoryScope();
+        var store = new AiMemoryStore(temp.SubPath("memory.db"));
+        await store.InitializeAsync();
+
+        var (workspaceKey, workspaceName) = WorkspaceIdentity.Compute(temp.RootPath);
+
+        await store.UpsertEpisodicMemoryAsync(new EpisodicMemoryEntry(
+            "ep-1", workspaceKey, workspaceName, "error_fix",
+            "Fixed SQLite FTS5 syntax error on hyphenated query",
+            "FTS5 threw syntax error on '-' token",
+            "Tokenized and double-quoted search terms before MATCH",
+            ["AiMemoryStore.cs"], "deepseek-v4", DateTimeOffset.UtcNow, DirtySync: true));
+
+        var epHits = await store.SearchEpisodicMemoriesAsync(workspaceKey, "FTS5 hyphenated", 5);
+        Assert.Single(epHits);
+        Assert.Equal("ep-1", epHits[0].ClientId);
+
+        await store.UpsertTaskCheckpointAsync(new TaskCheckpointEntry(
+            "cp-1", workspaceKey, workspaceName, "Implement 4-layer memory", "in_progress",
+            ["Step 1 schema"], ["Step 2 client", "Step 3 UI"], ["AiMemoryStore.cs"],
+            "Schema ready", "deepseek-v4", DateTimeOffset.UtcNow, DirtySync: true));
+
+        var active = await store.GetActiveCheckpointAsync(workspaceKey);
+        Assert.NotNull(active);
+        Assert.Equal("cp-1", active!.ClientId);
+        Assert.Equal("in_progress", active.Status);
+
+        await store.UpsertTaskCheckpointAsync(active with { Status = "completed", UpdatedUtc = DateTimeOffset.UtcNow });
+        Assert.Null(await store.GetActiveCheckpointAsync(workspaceKey));
+    }
+
+    [Fact]
+    public void AiCodingAgent_CompactionBoundaryNeverSplitsToolCalls()
+    {
+        var messages = new List<StoredAiMessage>
+        {
+            new(1, new AiMessage("user", "u1")),
+            new(2, new AiMessage("assistant", null, ToolCallsJson: "[{\"id\":\"1\"}]")),
+            new(3, new AiMessage("tool", "t1", ToolCallId: "1", Name: "read_workspace_file")),
+            new(4, new AiMessage("assistant", "a1")),
+            new(5, new AiMessage("user", "u2")),
+            new(6, new AiMessage("assistant", null, ToolCallsJson: "[{\"id\":\"2\"}]")),
+            new(7, new AiMessage("tool", "t2", ToolCallId: "2", Name: "search_workspace")),
+            new(8, new AiMessage("assistant", "a2")),
+            new(9, new AiMessage("user", "u3")),
+            new(10, new AiMessage("assistant", "a3"))
+        };
+
+        var cutIndex = AiCodingAgent.FindSafeCompactionBoundary(messages, minKeepTail: 4);
+
+        Assert.True(cutIndex > 0);
+        Assert.Equal("user", messages[cutIndex].Message.Role);
+    }
+
+    [Fact]
+    public async Task AiSettingsStore_GlobalApiKeySurvivesPreferenceSavesAndModeChanges()
+    {
+        using var temp = new TempDirectoryScope();
+        var store = new AiSettingsStore(temp.SubPath("settings"));
+        var wsOne = temp.SubPath("ws1");
+        var wsTwo = temp.SubPath("ws2");
+
+        var initial = AiProviderSettings.Default with
+        {
+            ApiKey = "nvapi-test-global-key-1234",
+            EditMode = AiEditMode.Auto,
+            LastWorkspacePath = wsOne,
+            RecentWorkspaces = [wsOne],
+            AgentPanelVisible = true
+        };
+        await store.SaveAsync(initial, clearApiKey: false);
+
+        var prefUpdate = initial with
+        {
+            ApiKey = string.Empty,
+            EditMode = AiEditMode.Review,
+            LastWorkspacePath = wsTwo,
+            RecentWorkspaces = [wsTwo, wsOne]
+        };
+        await store.SavePreferencesOnlyAsync(prefUpdate);
+
+        var loaded = await store.LoadAsync();
+        Assert.Equal("nvapi-test-global-key-1234", loaded.ApiKey);
+        Assert.Equal(wsTwo, loaded.LastWorkspacePath);
+        Assert.Equal(new[] { wsTwo, wsOne }, loaded.RecentWorkspaces);
+        Assert.Equal(AiEditMode.Review, loaded.EditMode);
+        Assert.True(loaded.AgentPanelVisible);
+        Assert.Equal("nvapi-test-global-key-1234", await store.ReloadSavedApiKeyAsync());
+    }
+}

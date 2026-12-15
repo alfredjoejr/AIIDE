@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install web asset dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Copy Monaco and xterm assets
+        run: npm run copy:monaco
+
+      - name: Restore solution
+        run: dotnet restore AIIDE.sln
+
+      - name: Build Release solution
+        run: dotnet build AIIDE.sln -c Release --no-restore -v minimal
+
+      - name: Run xUnit tests
+        run: dotnet test tests/AIIDE.Tests/AIIDE.Tests.csproj -c Release --no-build --verbosity normal --logger "trx;LogFileName=test-results.trx"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: '**/TestResults/*.trx'

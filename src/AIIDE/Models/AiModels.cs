@@ -66,7 +66,9 @@ public sealed record PendingFileEdit(
     string Summary,
     string? OriginalContent,
     string? OriginalSha256,
-    string NewContent);
+    string NewContent,
+    bool IsDelete = false,
+    bool IsDirectory = false);
 
 public sealed record WorkingMemoryContext(
     string? ActiveTabPath,

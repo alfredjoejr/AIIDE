@@ -898,10 +898,18 @@ public sealed partial class MainWindow : Window
 
     private async Task ShowAboutDialogAsync()
     {
+        var rawVersion = typeof(MainWindow).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>()
+            .FirstOrDefault()?.InformationalVersion;
+        var displayVersion = string.IsNullOrWhiteSpace(rawVersion)
+            ? (typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "0.1.0")
+            : rawVersion.Split('+')[0];
+
         var dialog = new ContentDialog
         {
             Title = "AIIDE",
-            Content = "Version 0.1.0\nBuilt with .NET 10, WinUI 3, and Monaco Editor.",
+            Content = $"Version {displayVersion}\nBuilt with .NET 10, WinUI 3, and Monaco Editor.",
             CloseButtonText = "OK",
             XamlRoot = RootGrid.XamlRoot
         };

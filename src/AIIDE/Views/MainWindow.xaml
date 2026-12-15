@@ -1046,30 +1046,57 @@
                                       HorizontalScrollMode="Disabled"
                                       HorizontalScrollBarVisibility="Disabled"
                                       VerticalScrollBarVisibility="Auto"
+                                      ViewChanged="AiChatScroll_ViewChanged"
+                                      SizeChanged="AiChatScroll_SizeChanged"
                                       Padding="10">
-                            <ItemsControl ItemsSource="{x:Bind AiMessages}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <Border Background="#252526"
-                                                BorderBrush="#2B2B2B"
-                                                BorderThickness="1"
-                                                CornerRadius="6"
-                                                Padding="10"
-                                                Margin="0,0,0,8">
-                                            <StackPanel Spacing="4">
-                                                <TextBlock Text="{Binding RoleLabel}"
-                                                           FontSize="11"
-                                                           FontWeight="SemiBold"
-                                                           Foreground="#9CDCFE" />
-                                                <TextBlock Text="{Binding Content}"
-                                                           TextWrapping="Wrap"
-                                                           IsTextSelectionEnabled="True"
-                                                           Foreground="#CCCCCC" />
-                                            </StackPanel>
-                                        </Border>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
+                            <StackPanel x:Name="AiChatContentPanel" SizeChanged="AiChatContentPanel_SizeChanged">
+                                <ItemsControl x:Name="AiMessagesItemsControl" ItemsSource="{x:Bind AiMessages}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="#252526"
+                                                    BorderBrush="#2B2B2B"
+                                                    BorderThickness="1"
+                                                    CornerRadius="6"
+                                                    Padding="10"
+                                                    Margin="0,0,0,8">
+                                                <StackPanel Spacing="4">
+                                                    <TextBlock Text="{Binding RoleLabel}"
+                                                               FontSize="11"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="#9CDCFE" />
+                                                    <TextBlock Text="{Binding Content}"
+                                                               TextWrapping="Wrap"
+                                                               IsTextSelectionEnabled="True"
+                                                               Foreground="#CCCCCC" />
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+
+                                <Border x:Name="AiLiveActivityCard"
+                                        Background="#202225"
+                                        BorderBrush="#2E4A62"
+                                        BorderThickness="1"
+                                        CornerRadius="6"
+                                        Padding="10,8"
+                                        Margin="0,0,0,8"
+                                        Visibility="Collapsed">
+                                    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <controls:ProgressRing x:Name="AiLiveProgressRing"
+                                                               Width="14"
+                                                               Height="14"
+                                                               IsActive="False"
+                                                               Foreground="#3794FF" />
+                                        <TextBlock x:Name="AiLiveActivityText"
+                                                   Text="Thinking..."
+                                                   FontSize="12"
+                                                   Foreground="#9CDCFE"
+                                                   VerticalAlignment="Center"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
                         </ScrollViewer>
 
                         <StackPanel x:Name="AiEmptyStatePanel"

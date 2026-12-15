@@ -139,12 +139,24 @@ public sealed class AiChatEntry
     {
     }
 
-    public AiChatEntry(string roleLabel, string content)
+    public AiChatEntry(
+        string roleLabel,
+        string content,
+        long? storedMessageId = null,
+        string? rawPrompt = null,
+        IReadOnlyList<AiImageAttachment>? attachments = null)
     {
         RoleLabel = roleLabel;
         Content = content;
+        StoredMessageId = storedMessageId;
+        RawPrompt = rawPrompt ?? content;
+        Attachments = attachments ?? [];
     }
 
     public string RoleLabel { get; set; } = string.Empty;
     public string Content { get; set; } = string.Empty;
+    public long? StoredMessageId { get; set; }
+    public string RawPrompt { get; set; } = string.Empty;
+    public IReadOnlyList<AiImageAttachment> Attachments { get; set; } = [];
+    public bool CanRevert => string.Equals(RoleLabel, "You", StringComparison.Ordinal);
 }

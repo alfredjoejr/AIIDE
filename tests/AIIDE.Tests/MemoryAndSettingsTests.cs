@@ -190,4 +190,38 @@ public sealed class MemoryAndSettingsTests
         Assert.True(loaded.AgentPanelVisible);
         Assert.Equal("nvapi-test-global-key-1234", await store.ReloadSavedApiKeyAsync());
     }
+
+    [Fact]
+    public async Task AiMemoryStore_DeleteMessagesFromIdRewindsMessagesAndStaleSummary()
+    {
+        using var temp = new TempDirectoryScope();
+        var store = new AiMemoryStore(temp.SubPath("memory.db"));
+        await store.InitializeAsync();
+
+        var conversationId = await store.GetOrCreateConversationIdAsync(temp.RootPath);
+        var id1 = await store.SaveMessageAsync(conversationId, new AiMessage("user", "first"));
+        var id2 = await store.SaveMessageAsync(conversationId, new AiMessage("assistant", "reply 1"));
+        var id3 = await store.SaveMessageAsync(conversationId, new AiMessage("user", "second"));
+        var id4 = await store.SaveMessageAsync(conversationId, new AiMessage("assistant", "reply 2"));
+
+        // Case A: summary extends past id3 -> must be invalidated on rewind from id3
+        await store.SaveConversationSummaryAsync(conversationId, "Summary through turn 2", id3);
+        await store.DeleteMessagesFromIdAsync(conversationId, id3);
+
+        var remaining = await store.GetRecentStoredMessagesAsync(conversationId);
+        Assert.Equal(2, remaining.Count);
+        Assert.Equal(new[] { id1, id2 }, remaining.Select(m => m.Id).ToArray());
+        Assert.Null(await store.GetConversationSummaryAsync(conversationId));
+
+        // Case B: summary ending strictly before rewind boundary is preserved
+        var id5 = await store.SaveMessageAsync(conversationId, new AiMessage("user", "third"));
+        await store.SaveConversationSummaryAsync(conversationId, "Summary through turn 1", id2);
+        await store.DeleteMessagesFromIdAsync(conversationId, id5);
+
+        var afterPartialRewind = await store.GetRecentStoredMessagesAsync(conversationId);
+        Assert.Equal(2, afterPartialRewind.Count);
+        var preservedSummary = await store.GetConversationSummaryAsync(conversationId);
+        Assert.NotNull(preservedSummary);
+        Assert.Equal("Summary through turn 1", preservedSummary!.Summary);
+    }
 }

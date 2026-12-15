@@ -99,7 +99,8 @@ public sealed class AiCodingAgent(
         IProgress<string>? progress,
         CancellationToken cancellationToken,
         IReadOnlySet<string>? dirtyOpenFilePaths = null,
-        IReadOnlyList<AiImageAttachment>? images = null)
+        IReadOnlyList<AiImageAttachment>? images = null,
+        Action<long>? onUserMessageSaved = null)
     {
         var workspace = Path.GetFullPath(workspacePath);
         SetWorkspace(workspace);
@@ -113,7 +114,8 @@ public sealed class AiCodingAgent(
         var persistedPrompt = images is { Count: > 0 }
             ? $"{prompt}\n\n[Attached image(s): {string.Join(", ", images.Select(i => i.FileName))}]"
             : prompt;
-        await memoryStore.SaveMessageAsync(conversationId, new AiMessage("user", persistedPrompt));
+        var userMessageId = await memoryStore.SaveMessageAsync(conversationId, new AiMessage("user", persistedPrompt));
+        onUserMessageSaved?.Invoke(userMessageId);
 
         // Layer 1: Working Memory compaction when unsummarized history grows large
         progress?.Report("Preparing 4-layer memory...");

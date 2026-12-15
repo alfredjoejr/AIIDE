@@ -181,10 +181,18 @@ public sealed class AiMemoryStore
 
     public async Task<IReadOnlyList<AiMessage>> GetRecentMessagesAsync(string conversationId, int limit = 40)
     {
+        var stored = await GetRecentStoredMessagesAsync(conversationId, limit);
+        return stored.Select(item => item.Message).ToList();
+    }
+
+    public async Task<IReadOnlyList<StoredAiMessage>> GetRecentStoredMessagesAsync(
+        string conversationId,
+        int limit = 40)
+    {
         await using var connection = await OpenConnectionAsync();
         await using var command = connection.CreateCommand();
         command.CommandText = """
-            SELECT role, content, tool_call_id, name, tool_calls_json, prompt_tokens, completion_tokens
+            SELECT id, role, content, tool_call_id, name, tool_calls_json, prompt_tokens, completion_tokens
             FROM messages
             WHERE conversation_id = $conversation
             ORDER BY id DESC
@@ -193,18 +201,20 @@ public sealed class AiMemoryStore
         command.Parameters.AddWithValue("$conversation", conversationId);
         command.Parameters.AddWithValue("$limit", limit);
 
-        var messages = new List<AiMessage>();
+        var messages = new List<StoredAiMessage>();
         await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync())
         {
-            messages.Add(new AiMessage(
-                reader.GetString(0),
-                reader.IsDBNull(1) ? null : reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                reader.IsDBNull(3) ? null : reader.GetString(3),
-                reader.IsDBNull(4) ? null : reader.GetString(4),
-                reader.GetInt32(5),
-                reader.GetInt32(6)));
+            messages.Add(new StoredAiMessage(
+                reader.GetInt64(0),
+                new AiMessage(
+                    reader.GetString(1),
+                    reader.IsDBNull(2) ? null : reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.GetInt32(6),
+                    reader.GetInt32(7))));
         }
 
         messages.Reverse();
@@ -257,7 +267,7 @@ public sealed class AiMemoryStore
         return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 
-    public async Task SaveMessageAsync(string conversationId, AiMessage message)
+    public async Task<long> SaveMessageAsync(string conversationId, AiMessage message)
     {
         await using var connection = await OpenConnectionAsync();
         await using var command = connection.CreateCommand();
@@ -271,6 +281,7 @@ public sealed class AiMemoryStore
                 $promptTokens, $completionTokens, $created
             );
             UPDATE conversations SET updated_utc = $created WHERE id = $conversation;
+            SELECT last_insert_rowid();
             """;
         command.Parameters.AddWithValue("$conversation", conversationId);
         command.Parameters.AddWithValue("$role", message.Role);
@@ -281,7 +292,27 @@ public sealed class AiMemoryStore
         command.Parameters.AddWithValue("$promptTokens", message.PromptTokens);
         command.Parameters.AddWithValue("$completionTokens", message.CompletionTokens);
         command.Parameters.AddWithValue("$created", DateTimeOffset.UtcNow.ToString("O"));
-        await command.ExecuteNonQueryAsync();
+        return Convert.ToInt64(await command.ExecuteScalarAsync());
+    }
+
+    public async Task DeleteMessagesFromIdAsync(string conversationId, long fromMessageId)
+    {
+        await using var connection = await OpenConnectionAsync();
+        await using var tx = (SqliteTransaction)await connection.BeginTransactionAsync();
+        await using (var cmd = connection.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                DELETE FROM conversation_summaries
+                WHERE conversation_id = $conversation AND summarized_up_to_message_id >= $fromId;
+                DELETE FROM messages
+                WHERE conversation_id = $conversation AND id >= $fromId;
+                """;
+            cmd.Parameters.AddWithValue("$conversation", conversationId);
+            cmd.Parameters.AddWithValue("$fromId", fromMessageId);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await tx.CommitAsync();
     }
 
     public async Task<ConversationSummary?> GetConversationSummaryAsync(string conversationId)

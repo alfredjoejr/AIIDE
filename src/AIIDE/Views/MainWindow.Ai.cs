@@ -22,6 +22,7 @@ public sealed partial class MainWindow : Window
     private const int MaxImageBytes = 5 * 1024 * 1024;
     private readonly List<AiImageAttachment> _pendingImages = [];
     private CancellationTokenSource? _aiTurnCts;
+    private bool _revertingTurn;
     private bool _stickChatToBottom = true;
     private bool _forceScrollToBottomPending;
     private bool _programmaticChatScroll;
@@ -174,18 +175,20 @@ public sealed partial class MainWindow : Window
             _conversationId = await _aiMemoryStore.GetOrCreateConversationIdAsync(workspacePath);
             _projectMemory = await _aiMemoryStore.GetProjectMemoryAsync(workspacePath);
 
-            var history = await _aiMemoryStore.GetRecentMessagesAsync(_conversationId);
-            foreach (var message in history)
+            var history = await _aiMemoryStore.GetRecentStoredMessagesAsync(_conversationId);
+            foreach (var stored in history)
             {
+                var message = stored.Message;
                 if (message.Role == "user" && message.Content is not null)
                 {
-                    AddAiChatEntry("You", message.Content);
+                    var raw = StripAttachedImageFooter(message.Content);
+                    AddAiChatEntry("You", message.Content, stored.Id, raw);
                 }
                 else if (message.Role == "assistant" &&
                          message.ToolCallsJson is null &&
                          !string.IsNullOrWhiteSpace(message.Content))
                 {
-                    AddAiChatEntry("AIIDE", message.Content);
+                    AddAiChatEntry("AIIDE", message.Content, stored.Id);
                 }
             }
             var savedEdit = await _aiMemoryStore.GetPendingEditAsync(workspacePath);
@@ -1716,10 +1719,11 @@ public sealed partial class MainWindow : Window
                     : prompt;
 
                 AiPromptBox.Text = string.Empty;
-                AddAiChatEntry("You", displayEntry);
+                var userEntry = AddAiChatEntry("You", displayEntry, rawPrompt: prompt, attachments: attachedImages);
                 SetAiLiveActivity("Thinking...");
                 RequestChatScrollToBottom(force: true);
                 _aiBusy = true;
+                _revertingTurn = false;
                 _aiTurnCts?.Dispose();
                 _aiTurnCts = new CancellationTokenSource();
                 var ct = _aiTurnCts.Token;
@@ -1753,7 +1757,8 @@ public sealed partial class MainWindow : Window
                             progress,
                             ct,
                             dirtyPaths,
-                            attachedImages);
+                            attachedImages,
+                            id => userEntry.StoredMessageId = id);
                         SetAiLiveActivity(null);
                         foreach (var response in result.AssistantMessages)
                         {
@@ -1845,8 +1850,11 @@ public sealed partial class MainWindow : Window
                 catch (OperationCanceledException)
                 {
                     SetAiLiveActivity(null);
-                    AddAiChatEntry("System", "Request cancelled.");
-                    AiUsageText.Text = "Cancelled";
+                    if (!_revertingTurn)
+                    {
+                        AddAiChatEntry("System", "Request cancelled.");
+                        AiUsageText.Text = "Cancelled";
+                    }
                 }
                 catch (Exception exception)
                 {
@@ -1858,6 +1866,7 @@ public sealed partial class MainWindow : Window
                 {
                     SetAiLiveActivity(null);
                     _aiBusy = false;
+                    _revertingTurn = false;
                     AiSendButtonIcon.Glyph = "\uE724";
                     ToolTipService.SetToolTip(AiSendButton, "Send (Enter)");
                     RequestChatScrollToBottom(force: false);
@@ -1894,10 +1903,104 @@ public sealed partial class MainWindow : Window
                 return list;
             }
 
-            private void AddAiChatEntry(string role, string content)
+            private AiChatEntry AddAiChatEntry(
+                string role,
+                string content,
+                long? storedMessageId = null,
+                string? rawPrompt = null,
+                IReadOnlyList<AiImageAttachment>? attachments = null)
             {
-                _aiMessages.Add(new AiChatEntry(role, content));
+                var entry = new AiChatEntry(role, content, storedMessageId, rawPrompt, attachments);
+                _aiMessages.Add(entry);
                 RequestChatScrollToBottom(force: true);
+                return entry;
+            }
+
+            private static string StripAttachedImageFooter(string content)
+            {
+                const string marker = "\n\n[Attached image(s): ";
+                var index = content.LastIndexOf(marker, StringComparison.Ordinal);
+                if (index >= 0 && content.EndsWith(']'))
+                {
+                    return content[..index];
+                }
+                return content;
+            }
+
+            private async void RevertChatMessageButton_Click(object sender, RoutedEventArgs e)
+            {
+                var entry = (sender as FrameworkElement)?.Tag as AiChatEntry;
+                if (entry is null)
+                {
+                    return;
+                }
+
+                var index = _aiMessages.IndexOf(entry);
+                if (index < 0)
+                {
+                    return;
+                }
+
+                if (_aiBusy)
+                {
+                    _revertingTurn = true;
+                    _aiTurnCts?.Cancel();
+                }
+
+                var rewindFromId = _aiMessages
+                    .Skip(index)
+                    .Select(item => item.StoredMessageId)
+                    .FirstOrDefault(id => id.HasValue);
+                if (rewindFromId is { } fromId &&
+                    _aiStorageReady &&
+                    !string.IsNullOrWhiteSpace(_conversationId))
+                {
+                    try
+                    {
+                        await _aiMemoryStore.DeleteMessagesFromIdAsync(_conversationId, fromId);
+                    }
+                    catch (Exception exception)
+                    {
+                        SetStatus($"Could not rewind stored conversation: {exception.Message}");
+                    }
+                }
+
+                for (var i = _aiMessages.Count - 1; i >= index; i--)
+                {
+                    _aiMessages.RemoveAt(i);
+                }
+
+                if (_aiAgent.PendingEdit is { } pending)
+                {
+                    if (!string.IsNullOrWhiteSpace(_workspacePath) && _aiStorageReady)
+                    {
+                        try
+                        {
+                            await _aiMemoryStore.DeletePendingEditAsync(_workspacePath);
+                        }
+                        catch
+                        {
+                            // Best effort cleanup when rewinding chat.
+                        }
+                    }
+                    _aiAgent.DiscardPendingEdit(pending);
+                    UpdatePendingEditUi(null);
+                }
+
+                AiPromptBox.Text = entry.RawPrompt;
+                _pendingImages.Clear();
+                if (entry.Attachments.Count > 0)
+                {
+                    _pendingImages.AddRange(entry.Attachments);
+                }
+                await RefreshAttachmentsStripAsync();
+
+                SetAiLiveActivity(null);
+                await RefreshAiUsageAsync();
+                UpdateAiEmptyState();
+                AiPromptBox.SelectionStart = AiPromptBox.Text.Length;
+                AiPromptBox.Focus(FocusState.Programmatic);
+                SetStatus("Reverted chat to selected prompt.");
             }
 
             private void SetAiLiveActivity(string? statusText)

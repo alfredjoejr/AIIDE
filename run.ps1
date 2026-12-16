@@ -128,13 +128,25 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "AIIDE build failed with exit code $LASTEXITCODE."
         }
+
+        if (-not $canSkipRestore) {
+            $nowUtc = [DateTime]::UtcNow
+            if (Test-Path -LiteralPath $appAssetsJson) {
+                (Get-Item -LiteralPath $appAssetsJson).LastWriteTimeUtc = $nowUtc
+            }
+            if (Test-Path -LiteralPath $coreAssetsJson) {
+                (Get-Item -LiteralPath $coreAssetsJson).LastWriteTimeUtc = $nowUtc
+            }
+        }
     }
 
     if (-not $NoLaunch) {
         Write-Host "Starting AIIDE ($Configuration)..."
-        & $exePath
-        if ($LASTEXITCODE -ne 0) {
-            throw "AIIDE exited with code $LASTEXITCODE."
+        $proc = Start-Process -FilePath $exePath -WorkingDirectory $outputDir -PassThru
+        Start-Sleep -Milliseconds 1500
+        if ($proc.HasExited -and $proc.ExitCode -ne 0) {
+            $hexCode = "0x{0:X8}" -f ($proc.ExitCode -band 0xFFFFFFFFL)
+            throw "AIIDE exited immediately with code $($proc.ExitCode) ($hexCode)."
         }
     }
 }

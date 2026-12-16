@@ -302,4 +302,69 @@ public sealed class WorkspaceToolsAndClientTests
             "http://localhost:11434/v1/chat/completions",
             NvidiaChatClient.BuildEndpoint("http://localhost:11434", "/chat/completions").AbsoluteUri);
     }
+
+    [Fact]
+    public void NvidiaChatClient_BuildOllamaNativeEndpointStripsV1AndAppendsApiPath()
+    {
+        Assert.Equal(
+            "https://demo-tunnel.ngrok-free.dev/api/chat",
+            NvidiaChatClient.BuildOllamaNativeEndpoint("https://demo-tunnel.ngrok-free.dev/v1", "/api/chat").AbsoluteUri);
+
+        Assert.Equal(
+            "https://demo-tunnel.ngrok-free.dev/api/tags",
+            NvidiaChatClient.BuildOllamaNativeEndpoint("https://demo-tunnel.ngrok-free.dev", "/api/tags").AbsoluteUri);
+
+        Assert.Equal(
+            "http://localhost:11434/api/chat",
+            NvidiaChatClient.BuildOllamaNativeEndpoint("http://localhost:11434/v1/chat/completions", "/api/chat").AbsoluteUri);
+    }
+
+    [Fact]
+    public void NvidiaChatClient_BuildOllamaMessagesConvertsToolArgsToJsonObjectAndExtractsBase64Images()
+    {
+        var toolCallsJson = """[{"id":"call_1","type":"function","function":{"name":"read_workspace_file","arguments":"{\"path\":\"README.md\"}"}}]""";
+        var image = new AiImageAttachment("screen.png", "image/png", "data:image/png;base64,iVBORw0KGgo=", 11);
+
+        var messages = new List<AiMessage>
+        {
+            new("user", "inspect", Images: [image]),
+            new("assistant", null, ToolCallsJson: toolCallsJson),
+            new("tool", "{\"ok\":true}", ToolCallId: "call_1", Name: "read_workspace_file")
+        };
+
+        var payload = NvidiaChatClient.BuildOllamaMessages(messages);
+        Assert.Equal("iVBORw0KGgo=", payload[0]!["images"]![0]!.GetValue<string>());
+        Assert.Equal("README.md", payload[1]!["tool_calls"]![0]!["function"]!["arguments"]!["path"]!.GetValue<string>());
+        Assert.Equal("read_workspace_file", payload[2]!["tool_name"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task NvidiaChatClient_ParseOllamaChatStreamAssemblesThinkingContentToolCallsAndUsage()
+    {
+        var ndjson = string.Join("\n",
+        [
+            "{\"model\":\"qwen3-coder:30b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":\"Checking workspace \"}}",
+            "{\"model\":\"qwen3-coder:30b\",\"message\":{\"role\":\"assistant\",\"content\":\"Let me read that.\"}}",
+            "{\"model\":\"qwen3-coder:30b\",\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_42\",\"function\":{\"name\":\"read_workspace_file\",\"arguments\":{\"path\":\"run.ps1\"}}}]},\"done\":true,\"prompt_eval_count\":310,\"eval_count\":27}",
+            ""
+        ]);
+
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(ndjson));
+        var progressUpdates = new List<string>();
+        var completion = await NvidiaChatClient.ParseOllamaChatStreamAsync(
+            stream,
+            status => progressUpdates.Add(status),
+            TimeSpan.FromSeconds(10),
+            CancellationToken.None);
+
+        Assert.Equal("Let me read that.", completion.Content);
+        Assert.Single(completion.ToolCalls);
+        Assert.Equal("call_42", completion.ToolCalls[0].Id);
+        Assert.Equal("read_workspace_file", completion.ToolCalls[0].Name);
+        Assert.Equal("{\"path\":\"run.ps1\"}", completion.ToolCalls[0].Arguments);
+        Assert.Equal(310, completion.PromptTokens);
+        Assert.Equal(27, completion.CompletionTokens);
+        Assert.Contains(progressUpdates, s => s.StartsWith("Thinking...", StringComparison.Ordinal));
+        Assert.Contains(progressUpdates, s => s.StartsWith("Preparing read_workspace_file", StringComparison.Ordinal));
+    }
 }

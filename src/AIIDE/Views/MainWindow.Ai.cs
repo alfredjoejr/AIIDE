@@ -476,10 +476,10 @@ public sealed partial class MainWindow : Window
                 };
                 var ollamaPresets = new (string Label, string ModelId, int Row, int Col)[]
                 {
-                    ("qwen2.5-coder:7b", "qwen2.5-coder:7b", 0, 0),
-                    ("qwen2.5-coder:14b", "qwen2.5-coder:14b", 0, 1),
-                    ("deepseek-r1:8b", "deepseek-r1:8b", 1, 0),
-                    ("llama3.2-vision:11b", "llama3.2-vision:11b", 1, 1)
+                    ("qwen3-coder:30b", "qwen3-coder:30b", 0, 0),
+                    ("qwen3-coder-next", "qwen3-coder-next", 0, 1),
+                    ("devstral-small-2", "devstral-small-2", 1, 0),
+                    ("gemma4:31b", "gemma4:31b", 1, 1)
                 };
                 foreach (var (label, modelId, row, col) in ollamaPresets)
                 {

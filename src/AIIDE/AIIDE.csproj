@@ -14,18 +14,60 @@
     <RootNamespace>AIIDE</RootNamespace>
     <PlatformTarget Condition="'$(PlatformTarget)' == '' or '$(PlatformTarget)' == 'AnyCPU' or '$(PlatformTarget)' == 'Any CPU'">$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant())</PlatformTarget>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <DefaultItemExcludes>$(DefaultItemExcludes);WebAssets\vs\**;WebAssets\xterm\**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+    <DisableXbfGeneration>true</DisableXbfGeneration>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.16" />
+    <ProjectReference Include="..\AIIDE.Core\AIIDE.Core.csproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="WebAssets\**\*">
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.2" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="WebAssets\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+
+  <Target Name="LinkStaticWebAssetsForDebug"
+          AfterTargets="Build"
+          Condition="'$(Configuration)' == 'Debug'">
+    <MakeDir Directories="$(OutDir)WebAssets" Condition="!Exists('$(OutDir)WebAssets')" />
+    <Exec Command='cmd /c mklink /J "$(OutDir)WebAssets\vs" "$(MSBuildProjectDirectory)\WebAssets\vs"'
+          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\vs') and !Exists('$(OutDir)WebAssets\vs')" />
+    <Exec Command='cmd /c mklink /J "$(OutDir)WebAssets\xterm" "$(MSBuildProjectDirectory)\WebAssets\xterm"'
+          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\xterm') and !Exists('$(OutDir)WebAssets\xterm')" />
+  </Target>
+
+  <Target Name="SyncStaticWebAssetsForRelease"
+          AfterTargets="Build"
+          Condition="'$(Configuration)' != 'Debug' and Exists('$(MSBuildProjectDirectory)\WebAssets\vs\loader.js') and Exists('$(MSBuildProjectDirectory)\WebAssets\xterm\xterm.js')"
+          Inputs="$(MSBuildProjectDirectory)\WebAssets\vs\loader.js;$(MSBuildProjectDirectory)\WebAssets\xterm\xterm.js"
+          Outputs="$(OutDir)WebAssets\vs\loader.js;$(OutDir)WebAssets\xterm\xterm.js">
+    <ItemGroup>
+      <_StaticWebAssets Include="WebAssets\vs\**\*;WebAssets\xterm\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_StaticWebAssets)"
+          DestinationFiles="@(_StaticWebAssets->'$(OutDir)%(Identity)')"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <Target Name="PublishStaticWebAssets"
+          AfterTargets="Publish"
+          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\vs\loader.js') and Exists('$(MSBuildProjectDirectory)\WebAssets\xterm\xterm.js')">
+    <ItemGroup>
+      <_PublishStaticWebAssets Include="WebAssets\vs\**\*;WebAssets\xterm\**\*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_PublishStaticWebAssets)"
+          DestinationFiles="@(_PublishStaticWebAssets->'$(PublishDir)%(Identity)')"
+          SkipUnchangedFiles="true" />
+  </Target>
 </Project>

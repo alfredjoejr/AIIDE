@@ -19,24 +19,12 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.16" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.0.2" />
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\..\src\AIIDE\Models\AiModels.cs" Link="Source\Models\AiModels.cs" />
-    <Compile Include="..\..\src\AIIDE\Models\MarkdownParser.cs" Link="Source\Models\MarkdownParser.cs" />
-    <Compile Include="..\..\src\AIIDE\Configuration\AiSettingsStore.cs" Link="Source\Configuration\AiSettingsStore.cs" />
-    <Compile Include="..\..\src\AIIDE\Workspace\WorkspaceIdentity.cs" Link="Source\Workspace\WorkspaceIdentity.cs" />
-    <Compile Include="..\..\src\AIIDE\Workspace\WorkspaceTools.cs" Link="Source\Workspace\WorkspaceTools.cs" />
-    <Compile Include="..\..\src\AIIDE\Memory\ProjectRulesLoader.cs" Link="Source\Memory\ProjectRulesLoader.cs" />
-    <Compile Include="..\..\src\AIIDE\Memory\AiMemoryStore.cs" Link="Source\Memory\AiMemoryStore.cs" />
-    <Compile Include="..\..\src\AIIDE\Memory\SupabaseMemoryClient.cs" Link="Source\Memory\SupabaseMemoryClient.cs" />
-    <Compile Include="..\..\src\AIIDE\Agent\NvidiaChatClient.cs" Link="Source\Agent\NvidiaChatClient.cs" />
-    <Compile Include="..\..\src\AIIDE\Agent\AiCodingAgent.cs" Link="Source\Agent\AiCodingAgent.cs" />
-    <Compile Include="..\..\src\AIIDE\Terminal\ConPtyTerminalSession.cs" Link="Source\Terminal\ConPtyTerminalSession.cs" />
+    <ProjectReference Include="..\..\src\AIIDE.Core\AIIDE.Core.csproj" />
   </ItemGroup>
 </Project>

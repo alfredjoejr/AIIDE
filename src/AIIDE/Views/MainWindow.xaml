@@ -1081,7 +1081,7 @@
                                                                       Foreground="#9D9D9D" />
                                                         </Button>
                                                     </Grid>
-                                                    <local:MarkdownMessageView MarkdownText="{x:Bind Content}" />
+                                                    <local:MarkdownMessageView MarkdownText="{x:Bind Content, Mode=OneWay}" />
                                                 </StackPanel>
                                             </Border>
                                         </DataTemplate>

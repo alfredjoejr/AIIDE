@@ -29,11 +29,11 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "list_workspace_files",
-              "description": "List files and folders inside the current workspace or a workspace-relative directory.",
+              "description": "List files and folders in workspace or a relative directory.",
               "parameters": {
                 "type": "object",
                 "properties": {
-                  "directory": { "type": "string", "description": "Optional workspace-relative directory; omit for the workspace root." }
+                  "directory": { "type": "string", "description": "Optional relative directory." }
                 },
                 "additionalProperties": false
               }
@@ -43,13 +43,13 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "read_workspace_file",
-              "description": "Read a UTF-8 text file inside the current workspace. Optionally pass 1-based start_line and end_line for large files.",
+              "description": "Read a UTF-8 workspace file (optional 1-based line range, max 400 lines).",
               "parameters": {
                 "type": "object",
                 "properties": {
                   "path": { "type": "string", "description": "Workspace-relative file path." },
-                  "start_line": { "type": "integer", "description": "Optional 1-based inclusive starting line number." },
-                  "end_line": { "type": "integer", "description": "Optional 1-based inclusive ending line number (max 400 lines per call)." }
+                  "start_line": { "type": "integer", "description": "Optional 1-based start line." },
+                  "end_line": { "type": "integer", "description": "Optional 1-based end line." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -60,12 +60,12 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "search_workspace",
-              "description": "Search text files in the workspace using the lexical and symbol-boosted index.",
+              "description": "Lexical and symbol search across workspace files.",
               "parameters": {
                 "type": "object",
                 "properties": {
-                  "query": { "type": "string", "description": "Text or symbol keywords to find." },
-                  "directory": { "type": "string", "description": "Optional workspace-relative directory." }
+                  "query": { "type": "string", "description": "Search keywords or symbol." },
+                  "directory": { "type": "string", "description": "Optional relative directory." }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -76,13 +76,13 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "propose_file_edit",
-              "description": "Propose creating or replacing a workspace text file. Do not use this to delete files; call delete_workspace_file instead.",
+              "description": "Create or replace a workspace file. Use delete_workspace_file to delete.",
               "parameters": {
                 "type": "object",
                 "properties": {
                   "path": { "type": "string", "description": "Workspace-relative file path." },
-                  "content": { "type": "string", "description": "Complete new text for the file." },
-                  "summary": { "type": "string", "description": "Short explanation of the proposed change." }
+                  "content": { "type": "string", "description": "Complete file text." },
+                  "summary": { "type": "string", "description": "Short summary of change." }
                 },
                 "required": ["path", "content", "summary"],
                 "additionalProperties": false
@@ -93,13 +93,13 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "delete_workspace_file",
-              "description": "Delete a file (or a subdirectory when recursive is true) from the current workspace. Always use this tool instead of emptying a file when the user asks to delete or remove files.",
+              "description": "Delete a workspace file or directory.",
               "parameters": {
                 "type": "object",
                 "properties": {
-                  "path": { "type": "string", "description": "Workspace-relative file or directory path to delete." },
-                  "summary": { "type": "string", "description": "Short explanation of why this file or directory is being deleted." },
-                  "recursive": { "type": "boolean", "description": "Optional; set true to delete a non-empty directory and its contents." }
+                  "path": { "type": "string", "description": "Relative file or directory path." },
+                  "summary": { "type": "string", "description": "Reason for deletion." },
+                  "recursive": { "type": "boolean", "description": "Set true for non-empty directories." }
                 },
                 "required": ["path", "summary"],
                 "additionalProperties": false
@@ -110,15 +110,15 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "save_semantic_memory",
-              "description": "Save a durable fact, user preference, architectural decision, or coding convention into cross-session semantic memory.",
+              "description": "Save a durable fact, preference, architecture note, or convention to memory.",
               "parameters": {
                 "type": "object",
                 "properties": {
-                  "category": { "type": "string", "enum": ["fact", "preference", "architecture", "convention"], "description": "Memory category." },
-                  "title": { "type": "string", "description": "Short descriptive title." },
-                  "content": { "type": "string", "description": "Concise durable detail to remember across sessions and models." },
-                  "scope": { "type": "string", "enum": ["workspace", "global"], "description": "Optional scope; defaults to workspace. Use global for user-wide preferences." },
-                  "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional search tags." }
+                  "category": { "type": "string", "enum": ["fact", "preference", "architecture", "convention"], "description": "Category." },
+                  "title": { "type": "string", "description": "Short title." },
+                  "content": { "type": "string", "description": "Durable detail." },
+                  "scope": { "type": "string", "enum": ["workspace", "global"], "description": "Scope (default workspace)." },
+                  "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags." }
                 },
                 "required": ["category", "title", "content"],
                 "additionalProperties": false
@@ -129,12 +129,12 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "search_memory",
-              "description": "Search cross-session semantic and episodic memory using hybrid keyword + vector retrieval.",
+              "description": "Search cross-session semantic and episodic memory.",
               "parameters": {
                 "type": "object",
                 "properties": {
-                  "query": { "type": "string", "description": "Search query describing facts, past errors, or decisions." },
-                  "layer": { "type": "string", "enum": ["all", "semantic", "episodic"], "description": "Optional memory layer filter; defaults to all." }
+                  "query": { "type": "string", "description": "Search query." },
+                  "layer": { "type": "string", "enum": ["all", "semantic", "episodic"], "description": "Layer filter." }
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -145,15 +145,15 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "record_episodic_memory",
-              "description": "Log a past task outcome or error-fix trace into episodic memory so future sessions and models avoid repeating mistakes.",
+              "description": "Log a task outcome or error-fix trace to episodic memory.",
               "parameters": {
                 "type": "object",
                 "properties": {
-                  "event_type": { "type": "string", "enum": ["task_outcome", "error_fix"], "description": "Type of episodic trace." },
-                  "summary": { "type": "string", "description": "Short summary of what happened." },
-                  "what_failed": { "type": "string", "description": "Optional description of the failure or pitfall." },
-                  "what_fixed_it": { "type": "string", "description": "Optional description of the fix or working approach." },
-                  "related_files": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace-relative file paths involved." }
+                  "event_type": { "type": "string", "enum": ["task_outcome", "error_fix"], "description": "Trace type." },
+                  "summary": { "type": "string", "description": "Outcome summary." },
+                  "what_failed": { "type": "string", "description": "Optional failure detail." },
+                  "what_fixed_it": { "type": "string", "description": "Optional fix detail." },
+                  "related_files": { "type": "array", "items": { "type": "string" }, "description": "Optional related paths." }
                 },
                 "required": ["event_type", "summary"],
                 "additionalProperties": false
@@ -164,16 +164,16 @@ public sealed class NvidiaChatClient
             "type": "function",
             "function": {
               "name": "save_task_checkpoint",
-              "description": "Save or update a mid-task workflow checkpoint so interrupted multi-step work can resume cleanly across restarts or model switches.",
+              "description": "Save a multi-step task checkpoint for resuming later.",
               "parameters": {
                 "type": "object",
                 "properties": {
-                  "task_title": { "type": "string", "description": "Short title of the multi-step task." },
-                  "status": { "type": "string", "enum": ["in_progress", "paused", "completed", "abandoned"], "description": "Current workflow state." },
-                  "completed_steps": { "type": "array", "items": { "type": "string" }, "description": "Steps already finished." },
-                  "remaining_steps": { "type": "array", "items": { "type": "string" }, "description": "Steps left to complete." },
-                  "active_files": { "type": "array", "items": { "type": "string" }, "description": "Optional workspace-relative files relevant to the task." },
-                  "notes": { "type": "string", "description": "Optional handoff notes for resuming." }
+                  "task_title": { "type": "string", "description": "Task title." },
+                  "status": { "type": "string", "enum": ["in_progress", "paused", "completed", "abandoned"], "description": "Status." },
+                  "completed_steps": { "type": "array", "items": { "type": "string" }, "description": "Completed steps." },
+                  "remaining_steps": { "type": "array", "items": { "type": "string" }, "description": "Remaining steps." },
+                  "active_files": { "type": "array", "items": { "type": "string" }, "description": "Optional active files." },
+                  "notes": { "type": "string", "description": "Optional notes." }
                 },
                 "required": ["task_title", "status", "completed_steps", "remaining_steps"],
                 "additionalProperties": false
@@ -291,7 +291,9 @@ public sealed class NvidiaChatClient
         CancellationToken cancellationToken,
         int maxTokens = DefaultMaxTokens,
         bool? enableThinking = null,
-        Action<string>? onStreamProgress = null)
+        Action<string>? onStreamProgress = null,
+        Action<string>? onPartialContent = null,
+        Action<int>? onApproximateOutputTokens = null)
     {
         if (string.IsNullOrWhiteSpace(settings.EffectiveModel))
         {
@@ -307,7 +309,9 @@ public sealed class NvidiaChatClient
                 cancellationToken,
                 maxTokens,
                 enableThinking,
-                onStreamProgress);
+                onStreamProgress,
+                onPartialContent,
+                onApproximateOutputTokens);
             if (nativeCompletion is not null)
             {
                 return nativeCompletion;
@@ -392,7 +396,9 @@ public sealed class NvidiaChatClient
                         responseStream,
                         onStreamProgress,
                         StreamChunkTimeout,
-                        cancellationToken);
+                        cancellationToken,
+                        onPartialContent,
+                        onApproximateOutputTokens);
                 }
 
                 var statusCode = (int)response.StatusCode;
@@ -480,7 +486,9 @@ public sealed class NvidiaChatClient
         CancellationToken cancellationToken,
         int maxTokens,
         bool? enableThinking,
-        Action<string>? onStreamProgress)
+        Action<string>? onStreamProgress,
+        Action<string>? onPartialContent,
+        Action<int>? onApproximateOutputTokens)
     {
         var endpoint = BuildOllamaNativeEndpoint(settings.EffectiveBaseUrl, "/api/chat");
         var hasImages = messages.Any(m => m.Images is { Count: > 0 });
@@ -500,6 +508,7 @@ public sealed class NvidiaChatClient
                 ["model"] = activeModel,
                 ["messages"] = BuildOllamaMessages(messages),
                 ["stream"] = true,
+                ["keep_alive"] = "60m",
                 ["options"] = new JsonObject
                 {
                     ["temperature"] = 0.2,
@@ -550,7 +559,9 @@ public sealed class NvidiaChatClient
                         responseStream,
                         onStreamProgress,
                         OllamaStreamChunkTimeout,
-                        cancellationToken);
+                        cancellationToken,
+                        onPartialContent,
+                        onApproximateOutputTokens);
                 }
 
                 if (response.StatusCode == HttpStatusCode.NotFound)
@@ -612,7 +623,9 @@ public sealed class NvidiaChatClient
         Stream stream,
         Action<string>? onStreamProgress,
         TimeSpan chunkTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onPartialContent = null,
+        Action<int>? onApproximateOutputTokens = null)
     {
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 8192, leaveOpen: true);
         var contentBuilder = new StringBuilder();
@@ -621,6 +634,7 @@ public sealed class NvidiaChatClient
         var promptTokens = 0;
         var completionTokens = 0;
         var lastReportTicks = 0L;
+        var streamState = new StreamThrottleState();
 
         void ReportProgress(string status, bool force = false)
         {
@@ -702,6 +716,7 @@ public sealed class NvidiaChatClient
                     {
                         reasoningBuilder.Append(thinkingChunk);
                         ReportProgress($"Thinking... (~{Math.Max(1, reasoningBuilder.Length / 4)} tok)");
+                        EmitStreamSnapshot(contentBuilder, reasoningBuilder, completionTokens, onPartialContent, onApproximateOutputTokens, ref streamState);
                     }
                 }
 
@@ -717,6 +732,7 @@ public sealed class NvidiaChatClient
                         ReportProgress(inThinkTag
                             ? $"Thinking... (~{Math.Max(1, contentBuilder.Length / 4)} tok)"
                             : $"Generating reply... (~{Math.Max(1, contentBuilder.Length / 4)} tok)");
+                        EmitStreamSnapshot(contentBuilder, reasoningBuilder, completionTokens, onPartialContent, onApproximateOutputTokens, ref streamState);
                     }
                 }
 
@@ -779,7 +795,9 @@ public sealed class NvidiaChatClient
         Stream stream,
         Action<string>? onStreamProgress,
         TimeSpan chunkTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onPartialContent = null,
+        Action<int>? onApproximateOutputTokens = null)
     {
         using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 8192, leaveOpen: true);
         var contentBuilder = new StringBuilder();
@@ -788,6 +806,7 @@ public sealed class NvidiaChatClient
         var promptTokens = 0;
         var completionTokens = 0;
         var lastReportTicks = 0L;
+        var streamState = new StreamThrottleState();
 
         void ReportProgress(string status, bool force = false)
         {
@@ -891,6 +910,7 @@ public sealed class NvidiaChatClient
                 {
                     reasoningBuilder.Append(chunk);
                     ReportProgress($"Thinking... (~{Math.Max(1, reasoningBuilder.Length / 4)} tok)");
+                    EmitStreamSnapshot(contentBuilder, reasoningBuilder, completionTokens, onPartialContent, onApproximateOutputTokens, ref streamState);
                 }
             }
 
@@ -906,6 +926,7 @@ public sealed class NvidiaChatClient
                     ReportProgress(inThinkTag
                         ? $"Thinking... (~{Math.Max(1, contentBuilder.Length / 4)} tok)"
                         : $"Generating reply... (~{Math.Max(1, contentBuilder.Length / 4)} tok)");
+                    EmitStreamSnapshot(contentBuilder, reasoningBuilder, completionTokens, onPartialContent, onApproximateOutputTokens, ref streamState);
                 }
             }
 
@@ -1035,6 +1056,68 @@ public sealed class NvidiaChatClient
             return sb.ToString();
         }
         return null;
+    }
+
+    internal static string? ExtractVisibleStreamingContent(string? rawContent)
+    {
+        if (string.IsNullOrWhiteSpace(rawContent))
+        {
+            return null;
+        }
+
+        var openThink = rawContent.IndexOf("<think>", StringComparison.OrdinalIgnoreCase);
+        if (openThink >= 0)
+        {
+            var closeThink = rawContent.LastIndexOf("</think>", StringComparison.OrdinalIgnoreCase);
+            if (closeThink < openThink)
+            {
+                return null;
+            }
+
+            var afterThink = rawContent[(closeThink + "</think>".Length)..].TrimStart();
+            return string.IsNullOrWhiteSpace(afterThink) ? null : afterThink;
+        }
+
+        return rawContent;
+    }
+
+    private struct StreamThrottleState
+    {
+        public long TokenTicks;
+        public long ContentTicks;
+    }
+
+    private static void EmitStreamSnapshot(
+        StringBuilder contentBuilder,
+        StringBuilder reasoningBuilder,
+        int completionTokens,
+        Action<string>? onPartialContent,
+        Action<int>? onApproximateOutputTokens,
+        ref StreamThrottleState state)
+    {
+        if (onPartialContent is null && onApproximateOutputTokens is null)
+        {
+            return;
+        }
+
+        var now = Environment.TickCount64;
+        var totalChars = reasoningBuilder.Length + contentBuilder.Length;
+        if (totalChars > 0 && onApproximateOutputTokens is not null && now - state.TokenTicks >= 120)
+        {
+            state.TokenTicks = now;
+            var approxTokens = completionTokens > 0 ? completionTokens : Math.Max(1, totalChars / 4);
+            onApproximateOutputTokens(approxTokens);
+        }
+
+        if (contentBuilder.Length > 0 && onPartialContent is not null && now - state.ContentTicks >= 120)
+        {
+            var visible = ExtractVisibleStreamingContent(contentBuilder.ToString());
+            if (!string.IsNullOrWhiteSpace(visible))
+            {
+                state.ContentTicks = now;
+                onPartialContent(visible);
+            }
+        }
     }
 
     private static string? NormalizeAssistantContent(string? raw, string? reasoningFallback)

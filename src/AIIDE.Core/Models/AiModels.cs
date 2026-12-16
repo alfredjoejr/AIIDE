@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 namespace AIIDE.Models;
 
 public enum AiEditMode
@@ -149,8 +151,10 @@ public sealed record TaskCheckpointEntry(
     DateTimeOffset UpdatedUtc,
     bool DirtySync = false);
 
-public sealed class AiChatEntry
+public sealed class AiChatEntry : INotifyPropertyChanged
 {
+    private string _content = string.Empty;
+
     public AiChatEntry()
     {
     }
@@ -163,14 +167,30 @@ public sealed class AiChatEntry
         IReadOnlyList<AiImageAttachment>? attachments = null)
     {
         RoleLabel = roleLabel;
-        Content = content;
+        _content = content;
         StoredMessageId = storedMessageId;
         RawPrompt = rawPrompt ?? content;
         Attachments = attachments ?? [];
     }
 
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public string RoleLabel { get; set; } = string.Empty;
-    public string Content { get; set; } = string.Empty;
+
+    public string Content
+    {
+        get => _content;
+        set
+        {
+            if (string.Equals(_content, value, StringComparison.Ordinal))
+            {
+                return;
+            }
+            _content = value;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Content)));
+        }
+    }
+
     public long? StoredMessageId { get; set; }
     public string RawPrompt { get; set; } = string.Empty;
     public IReadOnlyList<AiImageAttachment> Attachments { get; set; } = [];

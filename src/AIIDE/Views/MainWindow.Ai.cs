@@ -2043,6 +2043,55 @@ public sealed partial class MainWindow : Window
                 AiSendButtonIcon.Glyph = "\uE71A";
                 ToolTipService.SetToolTip(AiSendButton, "Stop");
 
+                var (basePrompt, baseCompletion) = _conversationId is not null && _aiStorageReady
+                    ? await _aiMemoryStore.GetUsageAsync(_conversationId)
+                    : (0L, 0L);
+
+                static string FormatLiveUsage(long inTok, long outTok, int liveOut) => liveOut > 0
+                    ? $"Tokens \u00B7 in {inTok:N0} \u00B7 out {outTok:N0} (+~{liveOut:N0})"
+                    : $"Tokens \u00B7 in {inTok:N0} \u00B7 out {outTok:N0}";
+
+                var turnCompleted = false;
+                AiChatEntry? streamingEntry = null;
+                void UpdateStreamingBubble(string? partialText)
+                {
+                    if (string.IsNullOrWhiteSpace(partialText))
+                    {
+                        if (streamingEntry is not null)
+                        {
+                            _aiMessages.Remove(streamingEntry);
+                            streamingEntry = null;
+                        }
+                        return;
+                    }
+
+                    if (streamingEntry is null)
+                    {
+                        streamingEntry = AddAiChatEntry("AIIDE", partialText);
+                    }
+                    else
+                    {
+                        streamingEntry.Content = partialText;
+                        RequestChatScrollToBottom(force: false);
+                    }
+                }
+
+                void CommitFinalAssistantMessage(string text)
+                {
+                    if (streamingEntry is not null)
+                    {
+                        streamingEntry.Content = text;
+                        streamingEntry = null;
+                        RequestChatScrollToBottom(force: false);
+                    }
+                    else
+                    {
+                        AddAiChatEntry("AIIDE", text);
+                    }
+                }
+
+                AiUsageText.Text = FormatLiveUsage(basePrompt, baseCompletion, 0);
+
                 try
                 {
                     if (!string.IsNullOrWhiteSpace(workspacePath) &&
@@ -2056,8 +2105,10 @@ public sealed partial class MainWindow : Window
                             .ToHashSet(StringComparer.OrdinalIgnoreCase);
                         var progress = new Progress<string>(status =>
                         {
-                            AiUsageText.Text = status;
-                            SetAiLiveActivity(status);
+                            if (!turnCompleted)
+                            {
+                                SetAiLiveActivity(status);
+                            }
                         });
                         var result = await _aiAgent.SendAsync(
                             _aiSettings,
@@ -2070,11 +2121,26 @@ public sealed partial class MainWindow : Window
                             ct,
                             dirtyPaths,
                             attachedImages,
-                            id => userEntry.StoredMessageId = id);
+                            id => userEntry.StoredMessageId = id,
+                            text => DispatcherQueue.TryEnqueue(() =>
+                            {
+                                if (!turnCompleted)
+                                {
+                                    UpdateStreamingBubble(text);
+                                }
+                            }),
+                            (turnIn, turnOut, liveOut) => DispatcherQueue.TryEnqueue(() =>
+                            {
+                                if (!turnCompleted)
+                                {
+                                    AiUsageText.Text = FormatLiveUsage(basePrompt + turnIn, baseCompletion + turnOut, liveOut);
+                                }
+                            }));
+                        turnCompleted = true;
                         SetAiLiveActivity(null);
                         foreach (var response in result.AssistantMessages)
                         {
-                            AddAiChatEntry("AIIDE", response);
+                            CommitFinalAssistantMessage(response);
                         }
 
                         if (result.AutoAppliedEdits.Count > 0)
@@ -2142,7 +2208,6 @@ public sealed partial class MainWindow : Window
                     else
                     {
                         // Standalone chat mode when no workspace folder is open yet
-                        AiUsageText.Text = "Thinking...";
                         SetAiLiveActivity("Thinking...");
                         var standaloneMessages = BuildStandaloneChatMessages(attachedImages);
                         var completion = await _nvidiaClient.CompleteAsync(
@@ -2152,21 +2217,44 @@ public sealed partial class MainWindow : Window
                             ct,
                             onStreamProgress: status => DispatcherQueue.TryEnqueue(() =>
                             {
-                                AiUsageText.Text = status;
-                                SetAiLiveActivity(status);
+                                if (!turnCompleted)
+                                {
+                                    SetAiLiveActivity(status);
+                                }
+                            }),
+                            onPartialContent: text => DispatcherQueue.TryEnqueue(() =>
+                            {
+                                if (!turnCompleted)
+                                {
+                                    UpdateStreamingBubble(text);
+                                }
+                            }),
+                            onApproximateOutputTokens: approx => DispatcherQueue.TryEnqueue(() =>
+                            {
+                                if (!turnCompleted)
+                                {
+                                    AiUsageText.Text = FormatLiveUsage(basePrompt, baseCompletion, approx);
+                                }
                             }));
+                        turnCompleted = true;
                         SetAiLiveActivity(null);
                         var reply = string.IsNullOrWhiteSpace(completion.Content)
                             ? "The model returned no text. Check the endpoint/model settings and try again."
                             : completion.Content;
-                        AddAiChatEntry("AIIDE", reply);
-                        AiUsageText.Text = $"Tokens \u00B7 in {completion.PromptTokens:N0} \u00B7 out {completion.CompletionTokens:N0}";
+                        CommitFinalAssistantMessage(reply);
+                        AiUsageText.Text = FormatLiveUsage(completion.PromptTokens, completion.CompletionTokens, 0);
                         UpdateModelStatusText();
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    turnCompleted = true;
                     SetAiLiveActivity(null);
+                    if (streamingEntry is not null && string.IsNullOrWhiteSpace(streamingEntry.Content))
+                    {
+                        _aiMessages.Remove(streamingEntry);
+                        streamingEntry = null;
+                    }
                     if (!_revertingTurn)
                     {
                         AddAiChatEntry("System", "Request cancelled.");
@@ -2175,13 +2263,21 @@ public sealed partial class MainWindow : Window
                 }
                 catch (Exception exception)
                 {
+                    turnCompleted = true;
                     SetAiLiveActivity(null);
+                    if (streamingEntry is not null && string.IsNullOrWhiteSpace(streamingEntry.Content))
+                    {
+                        _aiMessages.Remove(streamingEntry);
+                        streamingEntry = null;
+                    }
                     AddAiChatEntry("AIIDE", $"Request failed: {exception.Message}");
                     AiUsageText.Text = "Error";
                     SetStatus($"AI request failed: {exception.Message}");
                 }
                 finally
                 {
+                    turnCompleted = true;
+                    streamingEntry = null;
                     SetAiLiveActivity(null);
                     _aiBusy = false;
                     _revertingTurn = false;
@@ -2193,7 +2289,7 @@ public sealed partial class MainWindow : Window
 
             private IReadOnlyList<AiMessage> BuildStandaloneChatMessages(IReadOnlyList<AiImageAttachment>? activeImages = null)
             {
-                var systemPrompt = "You are AIIDE, a concise coding assistant. No workspace folder is currently open, so answer directly without invoking workspace file tools.";
+                var systemPrompt = $"You are AIIDE, a concise coding assistant.\nActive model: {_aiSettings.EffectiveModel}\nNo workspace folder is currently open, so answer directly without invoking workspace file tools.";
                 if (TabList.SelectedItem is EditorTab activeTab)
                 {
                     var preview = activeTab.Content.Length > 6000

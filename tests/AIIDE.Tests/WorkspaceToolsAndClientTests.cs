@@ -367,4 +367,67 @@ public sealed class WorkspaceToolsAndClientTests
         Assert.Contains(progressUpdates, s => s.StartsWith("Thinking...", StringComparison.Ordinal));
         Assert.Contains(progressUpdates, s => s.StartsWith("Preparing read_workspace_file", StringComparison.Ordinal));
     }
+
+    [Fact]
+    public void AiChatEntry_ContentSetterRaisesPropertyChanged()
+    {
+        var entry = new AiChatEntry("AIIDE", "Initial");
+        var changedProps = new List<string?>();
+        entry.PropertyChanged += (_, args) => changedProps.Add(args.PropertyName);
+
+        entry.Content = "Initial";
+        Assert.Empty(changedProps);
+
+        entry.Content = "Updated answer";
+        Assert.Single(changedProps);
+        Assert.Equal(nameof(AiChatEntry.Content), changedProps[0]);
+    }
+
+    [Fact]
+    public void AiCodingAgent_BuildSystemPromptIncludesActiveModelAndOmitsEmptyPlaceholders()
+    {
+        var prompt = AiCodingAgent.BuildSystemPrompt(
+            activeModel: "qwen3-coder:30b",
+            providerLabel: "Ollama",
+            workspacePath: @"C:\repo\demo",
+            editMode: AiEditMode.Auto,
+            projectMemory: string.Empty,
+            workingSummary: null,
+            projectRules: [],
+            activeCheckpoint: null);
+
+        Assert.Contains("Active model: qwen3-coder:30b (provider: Ollama)", prompt);
+        Assert.Contains("WITHOUT calling any tools", prompt);
+        Assert.DoesNotContain("<project-rules>", prompt);
+        Assert.DoesNotContain("<project-memory>", prompt);
+        Assert.DoesNotContain("<active-checkpoint>", prompt);
+    }
+
+    [Fact]
+    public async Task NvidiaChatClient_ParseOllamaChatStreamEmitsLiveVisibleContentWithoutUnclosedThinkTags()
+    {
+        var ndjson = string.Join("\n",
+        [
+            "{\"model\":\"qwen3-coder:30b\",\"message\":{\"role\":\"assistant\",\"content\":\"<think>hidden reasoning\"}}",
+            "{\"model\":\"qwen3-coder:30b\",\"message\":{\"role\":\"assistant\",\"content\":\"</think>I am qwen3-coder:30b.\"},\"done\":true,\"prompt_eval_count\":90,\"eval_count\":12}",
+            ""
+        ]);
+
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(ndjson));
+        var partialContents = new List<string>();
+        var approxTokens = new List<int>();
+        var completion = await NvidiaChatClient.ParseOllamaChatStreamAsync(
+            stream,
+            onStreamProgress: null,
+            TimeSpan.FromSeconds(10),
+            CancellationToken.None,
+            text => partialContents.Add(text),
+            tokens => approxTokens.Add(tokens));
+
+        Assert.Equal("I am qwen3-coder:30b.", completion.Content);
+        Assert.Single(partialContents);
+        Assert.Equal("I am qwen3-coder:30b.", partialContents[0]);
+        Assert.DoesNotContain(partialContents, s => s.Contains("<think>", StringComparison.OrdinalIgnoreCase));
+        Assert.NotEmpty(approxTokens);
+    }
 }

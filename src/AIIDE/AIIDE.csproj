@@ -18,7 +18,6 @@
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
-    <DisableXbfGeneration>true</DisableXbfGeneration>
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 
@@ -39,12 +38,16 @@
 
   <Target Name="LinkStaticWebAssetsForDebug"
           AfterTargets="Build"
-          Condition="'$(Configuration)' == 'Debug'">
+          Condition="'$(Configuration)' == 'Debug' and (!Exists('$(OutDir)WebAssets\vs\loader.js') or !Exists('$(OutDir)WebAssets\xterm\xterm.js'))">
     <MakeDir Directories="$(OutDir)WebAssets" Condition="!Exists('$(OutDir)WebAssets')" />
+    <Exec Command='cmd /c if exist "$(OutDir)WebAssets\vs" rmdir /s /q "$(OutDir)WebAssets\vs"'
+          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\vs\loader.js') and !Exists('$(OutDir)WebAssets\vs\loader.js')" />
     <Exec Command='cmd /c mklink /J "$(OutDir)WebAssets\vs" "$(MSBuildProjectDirectory)\WebAssets\vs"'
-          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\vs') and !Exists('$(OutDir)WebAssets\vs')" />
+          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\vs\loader.js') and !Exists('$(OutDir)WebAssets\vs\loader.js')" />
+    <Exec Command='cmd /c if exist "$(OutDir)WebAssets\xterm" rmdir /s /q "$(OutDir)WebAssets\xterm"'
+          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\xterm\xterm.js') and !Exists('$(OutDir)WebAssets\xterm\xterm.js')" />
     <Exec Command='cmd /c mklink /J "$(OutDir)WebAssets\xterm" "$(MSBuildProjectDirectory)\WebAssets\xterm"'
-          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\xterm') and !Exists('$(OutDir)WebAssets\xterm')" />
+          Condition="Exists('$(MSBuildProjectDirectory)\WebAssets\xterm\xterm.js') and !Exists('$(OutDir)WebAssets\xterm\xterm.js')" />
   </Target>
 
   <Target Name="SyncStaticWebAssetsForRelease"

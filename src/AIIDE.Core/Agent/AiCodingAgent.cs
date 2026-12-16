@@ -188,6 +188,7 @@ public sealed class AiCodingAgent(
         long promptTokens = 0;
         long completionTokens = 0;
         string? lastToolSummary = null;
+        var seenReadOnlyCalls = new HashSet<string>(StringComparer.Ordinal);
 
         _activeTurnContext = new TurnMemoryContext(settings, workspaceKey, workspaceName);
         try
@@ -241,18 +242,42 @@ public sealed class AiCodingAgent(
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     progress?.Report($"Using {call.Name}...");
+                    var isReadOnlyTool = call.Name is
+                        "read_workspace_file" or
+                        "search_workspace" or
+                        "list_workspace_files" or
+                        "search_memory";
+                    var callSignature = isReadOnlyTool
+                        ? $"{call.Name}:{call.Arguments.Trim()}"
+                        : null;
+
                     string result;
-                    try
+                    if (callSignature is not null && !seenReadOnlyCalls.Add(callSignature))
                     {
-                        result = await tools.ExecuteAsync(call, cancellationToken);
+                        result = JsonSerializer.Serialize(new
+                        {
+                            cached = true,
+                            note = "Identical read/search call was already executed earlier in this turn. Reuse the earlier result above instead of repeating it, or query a different path/line range."
+                        });
                     }
-                    catch (OperationCanceledException)
+                    else
                     {
-                        throw;
-                    }
-                    catch (Exception exception)
-                    {
-                        result = JsonSerializer.Serialize(new { error = exception.Message });
+                        try
+                        {
+                            result = await tools.ExecuteAsync(call, cancellationToken);
+                            if (!isReadOnlyTool)
+                            {
+                                seenReadOnlyCalls.Clear();
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception exception)
+                        {
+                            result = JsonSerializer.Serialize(new { error = exception.Message });
+                        }
                     }
 
                     var toolMessage = new AiMessage("tool", result, ToolCallId: call.Id, Name: call.Name);
@@ -296,17 +321,20 @@ public sealed class AiCodingAgent(
                 onStreamingText?.Invoke(null);
                 progress?.Report("Synthesizing findings...");
 
-                if (messages.Count > 0 && messages[^1].Role == "tool")
+                var synthesisMessages = new List<AiMessage>(messages);
+                if (synthesisMessages.Count > 0 && synthesisMessages[^1].Role == "tool")
                 {
-                    messages[^1] = messages[^1] with
-                    {
-                        Content = $"{messages[^1].Content}\n\n[System note: Tool call limit reached for this turn. Do not call any more tools; synthesize everything discovered so far and answer the user's request thoroughly.]"
-                    };
+                    synthesisMessages.Add(new AiMessage(
+                        "assistant",
+                        "I have completed inspecting the workspace files and search results."));
                 }
+                synthesisMessages.Add(new AiMessage(
+                    "user",
+                    "Your tool inspection phase for this turn is complete. Based on everything you already read and searched above, write your complete, detailed final answer to my request now. Do NOT say 'Let me search' or 'Let me check'—present your concrete findings directly."));
 
                 var synthesis = await client.CompleteAsync(
                     settings,
-                    messages,
+                    synthesisMessages,
                     includeTools: true,
                     cancellationToken,
                     onStreamProgress: status => progress?.Report(status),

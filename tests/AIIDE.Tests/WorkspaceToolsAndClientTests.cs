@@ -430,4 +430,49 @@ public sealed class WorkspaceToolsAndClientTests
         Assert.DoesNotContain(partialContents, s => s.Contains("<think>", StringComparison.OrdinalIgnoreCase));
         Assert.NotEmpty(approxTokens);
     }
+
+    [Fact]
+    public async Task WorkspaceTools_LargeSourceFileIsIndexedForSearchAndAutoWindowedOnRead()
+    {
+        using var temp = new TempDirectoryScope();
+        var sb = new System.Text.StringBuilder();
+        for (var i = 1; i <= 2500; i++)
+        {
+            if (i == 1800)
+            {
+                sb.AppendLine("    private async Task RecordEpisodicTraceAsync() { await Task.CompletedTask; }");
+            }
+            else
+            {
+                sb.AppendLine($"    // Padding line {i:D4}: 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ");
+            }
+        }
+        await File.WriteAllTextAsync(temp.SubPath("BigView.cs"), sb.ToString());
+        Assert.True(new FileInfo(temp.SubPath("BigView.cs")).Length > 80_000);
+
+        var tools = new WorkspaceTools(temp.RootPath);
+
+        var searchJson = await tools.ExecuteAsync(
+            new AiToolCall("s1", "search_workspace", "{\"query\":\"RecordEpisodicTraceAsync\"}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(searchJson))
+        {
+            var results = doc.RootElement.GetProperty("results");
+            Assert.True(results.GetArrayLength() >= 1);
+            Assert.Equal("BigView.cs", results[0].GetProperty("path").GetString());
+            Assert.Equal(1800, results[0].GetProperty("line").GetInt32());
+        }
+
+        var readJson = await tools.ExecuteAsync(
+            new AiToolCall("r1", "read_workspace_file", "{\"path\":\"BigView.cs\"}"),
+            CancellationToken.None);
+        using (var doc = JsonDocument.Parse(readJson))
+        {
+            Assert.True(doc.RootElement.GetProperty("truncated").GetBoolean());
+            Assert.Equal(1, doc.RootElement.GetProperty("startLine").GetInt32());
+            Assert.Equal(400, doc.RootElement.GetProperty("endLine").GetInt32());
+            Assert.True(doc.RootElement.GetProperty("totalLines").GetInt32() >= 2500);
+            Assert.Contains("Large file", doc.RootElement.GetProperty("note").GetString());
+        }
+    }
 }

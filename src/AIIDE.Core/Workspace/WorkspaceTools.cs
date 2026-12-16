@@ -12,7 +12,8 @@ public interface IMemoryToolHandler
 public sealed class WorkspaceTools
 {
     private const int MaxTextFileBytes = 80_000;
-    private const int MaxRangedFileBytes = 1_048_576;
+    private const int MaxIndexedFileBytes = 1_048_576;
+    private const int MaxRangedFileBytes = 2_097_152;
     private const int MaxLineRangeWindow = 400;
     private const int MaxProposedFileBytes = 512_000;
     private const int MaxSearchFiles = 1000;
@@ -268,7 +269,7 @@ public sealed class WorkspaceTools
 
         var info = new FileInfo(path);
         var hasRange = startLine.HasValue || endLine.HasValue;
-        if (!hasRange)
+        if (!hasRange && info.Length <= MaxTextFileBytes)
         {
             var content = await ReadTextFileAsync(path, MaxTextFileBytes, cancellationToken);
             var totalLines = CountLines(content);
@@ -303,13 +304,22 @@ public sealed class WorkspaceTools
             actualEnd = i + 1;
         }
 
+        var resolvedEnd = Math.Max(start, actualEnd);
+        var isTruncated = truncatedBySize ||
+                          (!hasRange && total > resolvedEnd) ||
+                          (endLine.HasValue && endLine.Value > clampedEnd);
+        var note = !hasRange
+            ? $"Large file ({total} lines); showing lines {start}-{resolvedEnd}. Pass start_line and end_line to read subsequent sections."
+            : null;
+
         return JsonSerializer.Serialize(new
         {
             path = relativePath,
             startLine = start,
-            endLine = Math.Max(start, actualEnd),
+            endLine = resolvedEnd,
             totalLines = total,
-            truncated = truncatedBySize || (endLine.HasValue && endLine.Value > clampedEnd),
+            truncated = isTruncated,
+            note,
             content = builder.ToString().TrimEnd('\n')
         });
     }
@@ -455,14 +465,23 @@ public sealed class WorkspaceTools
                 {
                     continue;
                 }
-                if (new FileInfo(file).Length > MaxTextFileBytes)
+                var relativePath = Path.GetRelativePath(_rootPath, file).Replace('\\', '/');
+                if (relativePath.Contains("WebAssets/vs/", StringComparison.OrdinalIgnoreCase) ||
+                    relativePath.Contains("WebAssets/xterm/", StringComparison.OrdinalIgnoreCase) ||
+                    file.EndsWith(".min.js", StringComparison.OrdinalIgnoreCase) ||
+                    file.EndsWith(".min.css", StringComparison.OrdinalIgnoreCase) ||
+                    file.EndsWith(".map", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (new FileInfo(file).Length > MaxIndexedFileBytes)
                 {
                     continue;
                 }
 
                 try
                 {
-                    var content = await ReadTextFileAsync(file, MaxTextFileBytes, cancellationToken);
+                    var content = await ReadTextFileAsync(file, MaxIndexedFileBytes, cancellationToken);
                     var lines = content.Split('\n');
                     for (var i = 0; i < lines.Length; i++)
                     {
@@ -470,7 +489,7 @@ public sealed class WorkspaceTools
                     }
 
                     indexed.Add(new IndexedWorkspaceFile(
-                        Path.GetRelativePath(_rootPath, file).Replace('\\', '/'),
+                        relativePath,
                         lines));
                 }
                 catch (OperationCanceledException)

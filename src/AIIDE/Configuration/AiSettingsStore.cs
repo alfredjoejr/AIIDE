@@ -9,6 +9,7 @@ public sealed class AiSettingsStore
     private const int MaxRecentWorkspaces = 8;
     private readonly string _settingsPath;
     private readonly string _credentialPath;
+    private readonly string _ollamaCredentialPath;
     private readonly string _supabaseSessionPath;
 
     public AiSettingsStore(string? baseDirectory = null)
@@ -20,6 +21,7 @@ public sealed class AiSettingsStore
             : baseDirectory;
         _settingsPath = Path.Combine(directory, "ai-settings.json");
         _credentialPath = Path.Combine(directory, "nvidia-api-key.bin");
+        _ollamaCredentialPath = Path.Combine(directory, "ollama-api-key.bin");
         _supabaseSessionPath = Path.Combine(directory, "supabase-session.bin");
     }
 
@@ -37,6 +39,9 @@ public sealed class AiSettingsStore
                     var editMode = string.Equals(saved.EditMode, "auto", StringComparison.OrdinalIgnoreCase)
                         ? AiEditMode.Auto
                         : AiEditMode.Review;
+                    var providerKind = string.Equals(saved.ProviderKind, "ollama", StringComparison.OrdinalIgnoreCase)
+                        ? AiProviderKind.Ollama
+                        : AiProviderKind.Nvidia;
                     settings = settings with
                     {
                         BaseUrl = string.IsNullOrWhiteSpace(saved.BaseUrl)
@@ -56,7 +61,14 @@ public sealed class AiSettingsStore
                         EditMode = editMode,
                         LastWorkspacePath = saved.LastWorkspacePath?.Trim() ?? string.Empty,
                         RecentWorkspaces = NormalizeWorkspaceList(saved.RecentWorkspaces),
-                        AgentPanelVisible = saved.AgentPanelVisible ?? false
+                        AgentPanelVisible = saved.AgentPanelVisible ?? false,
+                        ProviderKind = providerKind,
+                        OllamaBaseUrl = string.IsNullOrWhiteSpace(saved.OllamaBaseUrl)
+                            ? AiProviderSettings.DefaultOllamaBaseUrl
+                            : saved.OllamaBaseUrl.Trim(),
+                        OllamaModel = string.IsNullOrWhiteSpace(saved.OllamaModel)
+                            ? AiProviderSettings.DefaultOllamaModel
+                            : saved.OllamaModel.Trim()
                     };
                 }
             }
@@ -67,6 +79,7 @@ public sealed class AiSettingsStore
         }
 
         var apiKey = await ReloadSavedApiKeyAsync();
+        var ollamaApiKey = await ReloadSavedOllamaApiKeyAsync();
 
         var session = File.Exists(_supabaseSessionPath)
             ? await ReadSupabaseSessionAsync()
@@ -75,6 +88,7 @@ public sealed class AiSettingsStore
         return settings with
         {
             ApiKey = apiKey,
+            OllamaApiKey = ollamaApiKey,
             SupabaseUserEmail = string.IsNullOrWhiteSpace(session?.UserEmail)
                 ? settings.SupabaseUserEmail
                 : session.UserEmail,
@@ -85,13 +99,23 @@ public sealed class AiSettingsStore
 
     public async Task<string> ReloadSavedApiKeyAsync()
     {
-        if (!File.Exists(_credentialPath))
+        return await ReloadProtectedKeyAsync(_credentialPath);
+    }
+
+    public async Task<string> ReloadSavedOllamaApiKeyAsync()
+    {
+        return await ReloadProtectedKeyAsync(_ollamaCredentialPath);
+    }
+
+    private static async Task<string> ReloadProtectedKeyAsync(string path)
+    {
+        if (!File.Exists(path))
         {
             return string.Empty;
         }
         try
         {
-            return await ReadProtectedStringAsync(_credentialPath);
+            return await ReadProtectedStringAsync(path);
         }
         catch
         {
@@ -106,22 +130,31 @@ public sealed class AiSettingsStore
         await WriteAtomicallyAsync(_settingsPath, Encoding.UTF8.GetBytes(json));
     }
 
-    public async Task SaveAsync(AiProviderSettings settings, bool clearApiKey)
+    public async Task SaveAsync(
+        AiProviderSettings settings,
+        bool clearApiKey,
+        bool clearOllamaApiKey = false)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath)!);
         var json = BuildPersistedJson(settings);
         await WriteAtomicallyAsync(_settingsPath, Encoding.UTF8.GetBytes(json));
 
-        if (clearApiKey)
+        await SaveOrClearKeyAsync(_credentialPath, settings.ApiKey, clearApiKey);
+        await SaveOrClearKeyAsync(_ollamaCredentialPath, settings.OllamaApiKey, clearOllamaApiKey);
+    }
+
+    private static async Task SaveOrClearKeyAsync(string path, string key, bool clear)
+    {
+        if (clear)
         {
-            if (File.Exists(_credentialPath))
+            if (File.Exists(path))
             {
-                File.Delete(_credentialPath);
+                File.Delete(path);
             }
         }
-        else if (!string.IsNullOrWhiteSpace(settings.ApiKey))
+        else if (!string.IsNullOrWhiteSpace(key))
         {
-            await WriteProtectedStringAsync(_credentialPath, settings.ApiKey.Trim());
+            await WriteProtectedStringAsync(path, key.Trim());
         }
     }
 
@@ -141,7 +174,10 @@ public sealed class AiSettingsStore
             settings.EditMode == AiEditMode.Auto ? "auto" : "review",
             settings.LastWorkspacePath.Trim(),
             NormalizeWorkspaceList(settings.RecentWorkspaces),
-            settings.AgentPanelVisible);
+            settings.AgentPanelVisible,
+            settings.ProviderKind == AiProviderKind.Ollama ? "ollama" : "nvidia",
+            settings.OllamaBaseUrl.Trim(),
+            settings.OllamaModel.Trim());
         return JsonSerializer.Serialize(persisted, new JsonSerializerOptions { WriteIndented = true });
     }
 
@@ -264,7 +300,10 @@ public sealed class AiSettingsStore
         string? EditMode = null,
         string? LastWorkspacePath = null,
         string[]? RecentWorkspaces = null,
-        bool? AgentPanelVisible = null);
+        bool? AgentPanelVisible = null,
+        string? ProviderKind = null,
+        string? OllamaBaseUrl = null,
+        string? OllamaModel = null);
 
     private sealed record PersistedSupabaseSession(
         string AccessToken,

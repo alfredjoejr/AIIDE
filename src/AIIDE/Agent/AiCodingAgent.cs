@@ -355,7 +355,7 @@ public sealed class AiCodingAgent(
             title,
             content,
             tags,
-            context.Settings.Model,
+            context.Settings.EffectiveModel,
             embedding is not null ? context.Settings.EmbeddingModel.Trim() : null,
             embedding,
             DateTimeOffset.UtcNow,
@@ -459,7 +459,7 @@ public sealed class AiCodingAgent(
             whatFailed,
             whatFixedIt,
             relatedFiles,
-            context.Settings.Model,
+            context.Settings.EffectiveModel,
             DateTimeOffset.UtcNow,
             DirtySync: true);
 
@@ -508,7 +508,7 @@ public sealed class AiCodingAgent(
             remainingSteps,
             activeFiles,
             notes,
-            context.Settings.Model,
+            context.Settings.EffectiveModel,
             DateTimeOffset.UtcNow,
             DirtySync: true);
 
@@ -668,7 +668,7 @@ public sealed class AiCodingAgent(
             null,
             null,
             [],
-            settings.Model,
+            settings.EffectiveModel,
             DateTimeOffset.UtcNow,
             DirtySync: true));
 

@@ -28,6 +28,7 @@
 
   <ItemGroup>
     <Compile Include="..\..\src\AIIDE\Models\AiModels.cs" Link="Source\Models\AiModels.cs" />
+    <Compile Include="..\..\src\AIIDE\Models\MarkdownParser.cs" Link="Source\Models\MarkdownParser.cs" />
     <Compile Include="..\..\src\AIIDE\Configuration\AiSettingsStore.cs" Link="Source\Configuration\AiSettingsStore.cs" />
     <Compile Include="..\..\src\AIIDE\Workspace\WorkspaceIdentity.cs" Link="Source\Workspace\WorkspaceIdentity.cs" />
     <Compile Include="..\..\src\AIIDE\Workspace\WorkspaceTools.cs" Link="Source\Workspace\WorkspaceTools.cs" />

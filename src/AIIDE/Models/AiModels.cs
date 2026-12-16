@@ -6,6 +6,12 @@ public enum AiEditMode
     Auto = 1
 }
 
+public enum AiProviderKind
+{
+    Nvidia = 0,
+    Ollama = 1
+}
+
 public sealed record AiProviderSettings(
     string BaseUrl,
     string Model,
@@ -19,8 +25,14 @@ public sealed record AiProviderSettings(
     AiEditMode EditMode = AiEditMode.Review,
     string LastWorkspacePath = "",
     IReadOnlyList<string>? RecentWorkspaces = null,
-    bool AgentPanelVisible = false)
+    bool AgentPanelVisible = false,
+    AiProviderKind ProviderKind = AiProviderKind.Nvidia,
+    string OllamaBaseUrl = AiProviderSettings.DefaultOllamaBaseUrl,
+    string OllamaModel = AiProviderSettings.DefaultOllamaModel,
+    string OllamaApiKey = "")
 {
+    public const string DefaultOllamaBaseUrl = "http://localhost:11434/v1";
+    public const string DefaultOllamaModel = "qwen2.5-coder:7b";
     public const string DefaultSupabaseUrl = "https://jxcbdnncgchplowjwrjg.supabase.co";
     public const string DefaultSupabasePublishableKey = "sb_publishable_eQtSMWjEdc2l3A-0hxe2HA_Mu3TmkqU";
 
@@ -34,6 +46,10 @@ public sealed record AiProviderSettings(
         string.Empty,
         string.Empty,
         string.Empty);
+
+    public string EffectiveBaseUrl => ProviderKind == AiProviderKind.Ollama ? OllamaBaseUrl : BaseUrl;
+    public string EffectiveModel => ProviderKind == AiProviderKind.Ollama ? OllamaModel : Model;
+    public string EffectiveApiKey => ProviderKind == AiProviderKind.Ollama ? OllamaApiKey : ApiKey;
 
     public bool HasSupabaseSession =>
         !string.IsNullOrWhiteSpace(SupabaseUrl) &&

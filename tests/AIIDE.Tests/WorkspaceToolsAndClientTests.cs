@@ -286,4 +286,20 @@ public sealed class WorkspaceToolsAndClientTests
         Assert.Equal("read_workspace_file", completion.ToolCalls[0].Name);
         Assert.Equal("{\"path\":\"app/globals.css\"}", completion.ToolCalls[0].Arguments);
     }
+
+    [Fact]
+    public void NvidiaChatClient_BuildEndpointAutoAppendsV1ForBareNgrokAndLocalhostUrls()
+    {
+        Assert.Equal(
+            "https://demo-tunnel.ngrok-free.app/v1/chat/completions",
+            NvidiaChatClient.BuildEndpoint("https://demo-tunnel.ngrok-free.app", "/chat/completions").AbsoluteUri);
+
+        Assert.Equal(
+            "https://demo-tunnel.ngrok-free.app/v1/models",
+            NvidiaChatClient.BuildEndpoint("https://demo-tunnel.ngrok-free.app/v1", "/models").AbsoluteUri);
+
+        Assert.Equal(
+            "http://localhost:11434/v1/chat/completions",
+            NvidiaChatClient.BuildEndpoint("http://localhost:11434", "/chat/completions").AbsoluteUri);
+    }
 }

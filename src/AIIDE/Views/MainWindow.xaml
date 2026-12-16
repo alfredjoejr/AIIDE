@@ -1081,10 +1081,7 @@
                                                                       Foreground="#9D9D9D" />
                                                         </Button>
                                                     </Grid>
-                                                    <TextBlock Text="{x:Bind Content}"
-                                                               TextWrapping="Wrap"
-                                                               IsTextSelectionEnabled="True"
-                                                               Foreground="#CCCCCC" />
+                                                    <local:MarkdownMessageView MarkdownText="{x:Bind Content}" />
                                                 </StackPanel>
                                             </Border>
                                         </DataTemplate>

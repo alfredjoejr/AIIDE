@@ -224,4 +224,42 @@ public sealed class MemoryAndSettingsTests
         Assert.NotNull(preservedSummary);
         Assert.Equal("Summary through turn 1", preservedSummary!.Summary);
     }
+
+    [Fact]
+    public async Task AiSettingsStore_PreservesSeparateNvidiaAndOllamaCredentialsAcrossProviderSwitches()
+    {
+        using var temp = new TempDirectoryScope();
+        var store = new AiSettingsStore(temp.SubPath("settings"));
+
+        var initial = AiProviderSettings.Default with
+        {
+            ProviderKind = AiProviderKind.Ollama,
+            ApiKey = "nvapi-secret-key-9999",
+            OllamaBaseUrl = "https://demo-tunnel.ngrok-free.app/v1",
+            OllamaModel = "qwen2.5-coder:14b",
+            OllamaApiKey = "colab-gateway-token-7777"
+        };
+        await store.SaveAsync(initial, clearApiKey: false, clearOllamaApiKey: false);
+
+        var switchedBack = initial with
+        {
+            ProviderKind = AiProviderKind.Nvidia,
+            ApiKey = string.Empty,
+            OllamaApiKey = string.Empty
+        };
+        await store.SavePreferencesOnlyAsync(switchedBack);
+
+        var loaded = await store.LoadAsync();
+        Assert.Equal(AiProviderKind.Nvidia, loaded.ProviderKind);
+        Assert.Equal("nvapi-secret-key-9999", loaded.ApiKey);
+        Assert.Equal("https://demo-tunnel.ngrok-free.app/v1", loaded.OllamaBaseUrl);
+        Assert.Equal("qwen2.5-coder:14b", loaded.OllamaModel);
+        Assert.Equal("colab-gateway-token-7777", loaded.OllamaApiKey);
+        Assert.Equal("https://integrate.api.nvidia.com/v1", loaded.EffectiveBaseUrl);
+
+        var asOllama = loaded with { ProviderKind = AiProviderKind.Ollama };
+        Assert.Equal("https://demo-tunnel.ngrok-free.app/v1", asOllama.EffectiveBaseUrl);
+        Assert.Equal("qwen2.5-coder:14b", asOllama.EffectiveModel);
+        Assert.Equal("colab-gateway-token-7777", asOllama.EffectiveApiKey);
+    }
 }

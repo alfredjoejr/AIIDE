@@ -83,15 +83,24 @@ public sealed partial class MainWindow : Window
 
     private async Task EnsureApiKeyLoadedAsync()
     {
-        if (!string.IsNullOrWhiteSpace(_aiSettings.ApiKey))
+        var updated = _aiSettings;
+        if (string.IsNullOrWhiteSpace(updated.ApiKey))
         {
-            return;
+            var savedNvidia = await _aiSettingsStore.ReloadSavedApiKeyAsync();
+            if (!string.IsNullOrWhiteSpace(savedNvidia))
+            {
+                updated = updated with { ApiKey = savedNvidia };
+            }
         }
-        var savedKey = await _aiSettingsStore.ReloadSavedApiKeyAsync();
-        if (!string.IsNullOrWhiteSpace(savedKey))
+        if (string.IsNullOrWhiteSpace(updated.OllamaApiKey))
         {
-            _aiSettings = _aiSettings with { ApiKey = savedKey };
+            var savedOllama = await _aiSettingsStore.ReloadSavedOllamaApiKeyAsync();
+            if (!string.IsNullOrWhiteSpace(savedOllama))
+            {
+                updated = updated with { OllamaApiKey = savedOllama };
+            }
         }
+        _aiSettings = updated;
     }
 
     private async Task PersistPreferencesSilentlyAsync()
@@ -143,16 +152,19 @@ public sealed partial class MainWindow : Window
 
     private void UpdateModelStatusText(string? syncSuffix = null)
     {
-        var modelName = string.IsNullOrWhiteSpace(_aiSettings.Model)
+        var modelName = string.IsNullOrWhiteSpace(_aiSettings.EffectiveModel)
             ? "No model"
-            : _aiSettings.Model;
+            : _aiSettings.EffectiveModel;
+        var displayName = _aiSettings.ProviderKind == AiProviderKind.Ollama
+            ? $"Ollama \u00B7 {modelName}"
+            : modelName;
         var backend = _aiSettings.HasSupabaseSession
             ? "SQLite + Supabase"
             : "Local SQLite";
         ModelStatusText.Text = string.IsNullOrWhiteSpace(syncSuffix)
-            ? $"{modelName} \u00B7 {backend}"
-            : $"{modelName} \u00B7 {syncSuffix}";
-        AiModelText.Text = modelName;
+            ? $"{displayName} \u00B7 {backend}"
+            : $"{displayName} \u00B7 {syncSuffix}";
+        AiModelText.Text = displayName;
     }
 
     private async Task LoadProjectAiAsync(string workspacePath)
@@ -269,7 +281,7 @@ public sealed partial class MainWindow : Window
                 whatFailed,
                 whatFixedIt,
                 relatedFiles,
-                _aiSettings.Model,
+                _aiSettings.EffectiveModel,
                 DateTimeOffset.UtcNow,
                 DirtySync: true));
             if (_aiSettings.HasSupabaseSession)
@@ -292,18 +304,25 @@ public sealed partial class MainWindow : Window
             {
                 await _aiInitialization;
                 await EnsureApiKeyLoadedAsync();
+
+                var providerCombo = new ComboBox
+                {
+                    Header = "AI Provider",
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    ItemsSource = new[]
+                    {
+                        "NVIDIA NIM / Build (Cloud API)",
+                        "Ollama (Google Colab + ngrok / Localhost)"
+                    },
+                    SelectedIndex = _aiSettings.ProviderKind == AiProviderKind.Ollama ? 1 : 0
+                };
+
+                // --- NVIDIA NIM / Build fields ---
                 var baseUrlBox = new TextBox
                 {
-                    Header = "OpenAI-compatible API base URL",
+                    Header = "NVIDIA API base URL",
                     Text = _aiSettings.BaseUrl,
-                    PlaceholderText = "https://<your-ngrok-domain>/v1"
-                };
-                var endpointHelp = new TextBlock
-                {
-                    Text = "Use the server's API root, ending in /v1 (not /chat/completions). For Colab, start the AIIDE starter notebook, then paste its HTTPS URL here. Use its access token below.",
-                    TextWrapping = TextWrapping.Wrap,
-                    FontSize = 12,
-                    Opacity = 0.78
+                    PlaceholderText = "https://integrate.api.nvidia.com/v1"
                 };
                 var modelBox = new TextBox
                 {
@@ -312,7 +331,7 @@ public sealed partial class MainWindow : Window
                     PlaceholderText = "nvidia/nemotron-3-ultra-550b-a55b"
                 };
 
-                Button CreatePresetButton(string label, string modelId)
+                Button CreatePresetButton(string label, string modelId, TextBox targetBox)
                 {
                     var btn = new Button
                     {
@@ -321,11 +340,11 @@ public sealed partial class MainWindow : Window
                         Padding = new Thickness(8, 5, 8, 5),
                         HorizontalAlignment = HorizontalAlignment.Stretch
                     };
-                    btn.Click += (_, _) => modelBox.Text = modelId;
+                    btn.Click += (_, _) => targetBox.Text = modelId;
                     return btn;
                 }
 
-                var presetGrid = new Grid
+                var nvidiaPresetGrid = new Grid
                 {
                     ColumnSpacing = 6,
                     RowSpacing = 6,
@@ -338,11 +357,10 @@ public sealed partial class MainWindow : Window
                     {
                         new RowDefinition { Height = GridLength.Auto },
                         new RowDefinition { Height = GridLength.Auto },
-                        new RowDefinition { Height = GridLength.Auto },
                         new RowDefinition { Height = GridLength.Auto }
                     }
                 };
-                var presetButtons = new (string Label, string ModelId, int Row, int Col)[]
+                var nvidiaPresets = new (string Label, string ModelId, int Row, int Col)[]
                 {
                     ("nemotron-3-ultra-550b", "nvidia/nemotron-3-ultra-550b-a55b", 0, 0),
                     ("nemotron-3.5-super-vl (Vision)", "nvidia/nemotron-3.5-super-vl-120b-a12b", 0, 1),
@@ -350,17 +368,13 @@ public sealed partial class MainWindow : Window
                     ("nemotron-3.5-lightning-30b", "nvidia/nemotron-3.5-lightning-30b-a3b", 1, 1),
                     ("nemotron-3.5-bolt-e4b", "nvidia/nemotron-3.5-bolt-e4b", 2, 0)
                 };
-                foreach (var (label, modelId, row, col) in presetButtons)
+                foreach (var (label, modelId, row, col) in nvidiaPresets)
                 {
-                    var btn = CreatePresetButton(label, modelId);
+                    var btn = CreatePresetButton(label, modelId, modelBox);
                     Grid.SetRow(btn, row);
                     Grid.SetColumn(btn, col);
-                    presetGrid.Children.Add(btn);
+                    nvidiaPresetGrid.Children.Add(btn);
                 }
-                var colabModelButton = CreatePresetButton("qwen2.5-coder:7b (Colab notebook)", "qwen2.5-coder:7b");
-                Grid.SetRow(colabModelButton, 3);
-                Grid.SetColumnSpan(colabModelButton, 2);
-                presetGrid.Children.Add(colabModelButton);
 
                 var embeddingModelBox = new TextBox
                 {
@@ -370,21 +384,167 @@ public sealed partial class MainWindow : Window
                 };
                 var apiKeyBox = new PasswordBox
                 {
-                    Header = "API key / endpoint access token (Bearer)",
+                    Header = "NVIDIA API key / bearer token",
                     PlaceholderText = "Leave blank to keep the saved key"
                 };
                 var savedKeyLabel = new TextBlock
                 {
                     TextWrapping = TextWrapping.Wrap,
                     Text = string.IsNullOrEmpty(_aiSettings.ApiKey)
-                        ? "No API key is saved."
+                        ? "No NVIDIA API key is saved."
                         : $"Saved globally for all folders ({MaskApiKey(_aiSettings.ApiKey)}). Leave blank above to keep it.",
                     Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                         string.IsNullOrEmpty(_aiSettings.ApiKey)
                             ? Windows.UI.Color.FromArgb(255, 160, 160, 160)
                             : Windows.UI.Color.FromArgb(255, 78, 201, 176))
                 };
-                var clearKeyBox = new CheckBox { Content = "Remove the saved API key" };
+                var clearKeyBox = new CheckBox { Content = "Remove the saved NVIDIA API key" };
+
+                var nvidiaPanel = new StackPanel
+                {
+                    Spacing = 10,
+                    Children =
+                    {
+                        baseUrlBox,
+                        modelBox,
+                        nvidiaPresetGrid,
+                        embeddingModelBox,
+                        apiKeyBox,
+                        savedKeyLabel,
+                        clearKeyBox
+                    }
+                };
+
+                // --- Ollama (Google Colab + ngrok / Localhost) fields ---
+                var ollamaGuideText = new TextBlock
+                {
+                    Text = "Run Ollama on Google Colab + ngrok (or local Ollama), paste the HTTPS ngrok URL (/v1 added automatically if omitted) and access token below, then click Fetch Models or Test Connection.",
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 12,
+                    Opacity = 0.82
+                };
+                var openColabButton = new Button { Content = "Open Colab + ngrok Notebook" };
+                var useLocalhostButton = new Button { Content = "Use Localhost (:11434)" };
+                var ollamaUrlBox = new TextBox
+                {
+                    Header = "Ollama / ngrok Base URL",
+                    Text = _aiSettings.OllamaBaseUrl,
+                    PlaceholderText = "https://xxxx.ngrok-free.app/v1  or  http://localhost:11434/v1"
+                };
+                useLocalhostButton.Click += (_, _) => ollamaUrlBox.Text = AiProviderSettings.DefaultOllamaBaseUrl;
+                openColabButton.Click += async (_, _) =>
+                {
+                    await Launcher.LaunchUriAsync(new Uri(
+                        "https://colab.research.google.com/github/alfredjoejr/AIIDE/blob/main/docs/AIIDE-Colab-Ollama.ipynb"));
+                };
+
+                var ollamaModelBox = new TextBox
+                {
+                    Header = "Ollama model name",
+                    Text = _aiSettings.OllamaModel,
+                    PlaceholderText = "qwen2.5-coder:7b"
+                };
+                var fetchModelsButton = new Button { Content = "Fetch Models" };
+                var fetchedModelsCombo = new ComboBox
+                {
+                    Header = "Available models from server",
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    Visibility = Visibility.Collapsed
+                };
+                fetchedModelsCombo.SelectionChanged += (_, _) =>
+                {
+                    if (fetchedModelsCombo.SelectedItem is string picked && !string.IsNullOrWhiteSpace(picked))
+                    {
+                        ollamaModelBox.Text = picked;
+                    }
+                };
+
+                var ollamaPresetGrid = new Grid
+                {
+                    ColumnSpacing = 6,
+                    RowSpacing = 6,
+                    ColumnDefinitions =
+                    {
+                        new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                        new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }
+                    },
+                    RowDefinitions =
+                    {
+                        new RowDefinition { Height = GridLength.Auto },
+                        new RowDefinition { Height = GridLength.Auto }
+                    }
+                };
+                var ollamaPresets = new (string Label, string ModelId, int Row, int Col)[]
+                {
+                    ("qwen2.5-coder:7b", "qwen2.5-coder:7b", 0, 0),
+                    ("qwen2.5-coder:14b", "qwen2.5-coder:14b", 0, 1),
+                    ("deepseek-r1:8b", "deepseek-r1:8b", 1, 0),
+                    ("llama3.2-vision:11b", "llama3.2-vision:11b", 1, 1)
+                };
+                foreach (var (label, modelId, row, col) in ollamaPresets)
+                {
+                    var btn = CreatePresetButton(label, modelId, ollamaModelBox);
+                    Grid.SetRow(btn, row);
+                    Grid.SetColumn(btn, col);
+                    ollamaPresetGrid.Children.Add(btn);
+                }
+
+                var ollamaKeyBox = new PasswordBox
+                {
+                    Header = "Colab gateway Bearer token (leave blank for unprotected localhost Ollama)",
+                    PlaceholderText = string.IsNullOrEmpty(_aiSettings.OllamaApiKey)
+                        ? "Paste token printed by Colab notebook (optional)"
+                        : "Leave blank to keep the saved Ollama token"
+                };
+                var ollamaSavedKeyLabel = new TextBlock
+                {
+                    TextWrapping = TextWrapping.Wrap,
+                    Text = string.IsNullOrEmpty(_aiSettings.OllamaApiKey)
+                        ? "No Ollama/Colab token saved (optional for localhost)."
+                        : $"Saved globally for Ollama ({MaskApiKey(_aiSettings.OllamaApiKey)}).",
+                    Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                        string.IsNullOrEmpty(_aiSettings.OllamaApiKey)
+                            ? Windows.UI.Color.FromArgb(255, 160, 160, 160)
+                            : Windows.UI.Color.FromArgb(255, 78, 201, 176))
+                };
+                var clearOllamaKeyBox = new CheckBox { Content = "Remove the saved Ollama/Colab token" };
+
+                var ollamaPanel = new StackPanel
+                {
+                    Spacing = 10,
+                    Children =
+                    {
+                        ollamaGuideText,
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 8,
+                            Children = { openColabButton, useLocalhostButton }
+                        },
+                        ollamaUrlBox,
+                        ollamaModelBox,
+                        new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            Spacing = 8,
+                            Children = { fetchModelsButton }
+                        },
+                        fetchedModelsCombo,
+                        ollamaPresetGrid,
+                        ollamaKeyBox,
+                        ollamaSavedKeyLabel,
+                        clearOllamaKeyBox
+                    }
+                };
+
+                void SyncProviderVisibility()
+                {
+                    var isOllama = providerCombo.SelectedIndex == 1;
+                    nvidiaPanel.Visibility = isOllama ? Visibility.Collapsed : Visibility.Visible;
+                    ollamaPanel.Visibility = isOllama ? Visibility.Visible : Visibility.Collapsed;
+                }
+                SyncProviderVisibility();
+
                 var editModeCombo = new ComboBox
                 {
                     Header = "Agent edit mode (switch anytime in the chatbox)",
@@ -397,6 +557,37 @@ public sealed partial class MainWindow : Window
                     SelectedIndex = _aiSettings.EditMode == AiEditMode.Auto ? 1 : 0
                 };
 
+                AiProviderSettings BuildCandidateSettings()
+                {
+                    var nvidiaKey = clearKeyBox.IsChecked == true
+                        ? string.Empty
+                        : string.IsNullOrWhiteSpace(apiKeyBox.Password)
+                            ? _aiSettings.ApiKey
+                            : apiKeyBox.Password.Trim();
+                    var ollamaKey = clearOllamaKeyBox.IsChecked == true
+                        ? string.Empty
+                        : string.IsNullOrWhiteSpace(ollamaKeyBox.Password)
+                            ? _aiSettings.OllamaApiKey
+                            : ollamaKeyBox.Password.Trim();
+
+                    return _aiSettings with
+                    {
+                        ProviderKind = providerCombo.SelectedIndex == 1 ? AiProviderKind.Ollama : AiProviderKind.Nvidia,
+                        BaseUrl = baseUrlBox.Text.Trim(),
+                        Model = modelBox.Text.Trim(),
+                        EmbeddingModel = embeddingModelBox.Text.Trim(),
+                        ApiKey = nvidiaKey,
+                        OllamaBaseUrl = string.IsNullOrWhiteSpace(ollamaUrlBox.Text)
+                            ? AiProviderSettings.DefaultOllamaBaseUrl
+                            : ollamaUrlBox.Text.Trim(),
+                        OllamaModel = string.IsNullOrWhiteSpace(ollamaModelBox.Text)
+                            ? AiProviderSettings.DefaultOllamaModel
+                            : ollamaModelBox.Text.Trim(),
+                        OllamaApiKey = ollamaKey,
+                        EditMode = editModeCombo.SelectedIndex == 1 ? AiEditMode.Auto : AiEditMode.Review
+                    };
+                }
+
                 var testConnectionButton = new Button { Content = "Test Connection" };
                 var testStatusLabel = new TextBlock
                 {
@@ -405,21 +596,49 @@ public sealed partial class MainWindow : Window
                     Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                         Windows.UI.Color.FromArgb(255, 160, 160, 160))
                 };
+
+                fetchModelsButton.Click += async (_, _) =>
+                {
+                    fetchModelsButton.IsEnabled = false;
+                    testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                        Windows.UI.Color.FromArgb(255, 156, 220, 254));
+                    testStatusLabel.Text = "Fetching models from Ollama / ngrok...";
+                    try
+                    {
+                        var candidate = BuildCandidateSettings() with { ProviderKind = AiProviderKind.Ollama };
+                        var models = await _nvidiaClient.ListModelsAsync(candidate, CancellationToken.None);
+                        if (models.Count == 0)
+                        {
+                            testStatusLabel.Text = "Connected, but no pulled models were returned. Run '!ollama pull qwen2.5-coder:7b' first.";
+                        }
+                        else
+                        {
+                            fetchedModelsCombo.ItemsSource = models;
+                            fetchedModelsCombo.Visibility = Visibility.Visible;
+                            var currentIdx = models.ToList().FindIndex(m =>
+                                string.Equals(m, ollamaModelBox.Text.Trim(), StringComparison.OrdinalIgnoreCase));
+                            fetchedModelsCombo.SelectedIndex = currentIdx >= 0 ? currentIdx : 0;
+                            testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                                Windows.UI.Color.FromArgb(255, 78, 201, 176));
+                            testStatusLabel.Text = $"Loaded {models.Count} model(s): {string.Join(", ", models.Take(5))}" +
+                                                   (models.Count > 5 ? "..." : string.Empty);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                            Windows.UI.Color.FromArgb(255, 244, 135, 113));
+                        testStatusLabel.Text = $"Could not fetch models: {ex.Message}";
+                    }
+                    finally
+                    {
+                        fetchModelsButton.IsEnabled = true;
+                    }
+                };
+
                 testConnectionButton.Click += async (_, _) =>
                 {
-                    var keyForTest = clearKeyBox.IsChecked == true
-                        ? string.Empty
-                        : string.IsNullOrWhiteSpace(apiKeyBox.Password)
-                            ? _aiSettings.ApiKey
-                            : apiKeyBox.Password.Trim();
-                    var candidateSettings = _aiSettings with
-                    {
-                        BaseUrl = baseUrlBox.Text.Trim(),
-                        Model = modelBox.Text.Trim(),
-                        EmbeddingModel = embeddingModelBox.Text.Trim(),
-                        ApiKey = keyForTest,
-                        EditMode = editModeCombo.SelectedIndex == 1 ? AiEditMode.Auto : AiEditMode.Review
-                    };
+                    var candidateSettings = BuildCandidateSettings();
 
                     testConnectionButton.IsEnabled = false;
                     testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
@@ -430,12 +649,21 @@ public sealed partial class MainWindow : Window
                         var (reply, elapsedMs) = await _nvidiaClient.TestConnectionAsync(
                             candidateSettings,
                             CancellationToken.None);
-                        await _aiSettingsStore.SaveAsync(candidateSettings, clearApiKey: false);
+                        await _aiSettingsStore.SaveAsync(
+                            candidateSettings,
+                            clearApiKey: clearKeyBox.IsChecked == true,
+                            clearOllamaApiKey: clearOllamaKeyBox.IsChecked == true);
                         _aiSettings = candidateSettings;
                         if (!string.IsNullOrEmpty(_aiSettings.ApiKey))
                         {
                             savedKeyLabel.Text = $"Saved globally for all folders ({MaskApiKey(_aiSettings.ApiKey)}). Leave blank above to keep it.";
                             savedKeyLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                                Windows.UI.Color.FromArgb(255, 78, 201, 176));
+                        }
+                        if (!string.IsNullOrEmpty(_aiSettings.OllamaApiKey))
+                        {
+                            ollamaSavedKeyLabel.Text = $"Saved globally for Ollama ({MaskApiKey(_aiSettings.OllamaApiKey)}).";
+                            ollamaSavedKeyLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                                 Windows.UI.Color.FromArgb(255, 78, 201, 176));
                         }
                         UpdateEditModeUi();
@@ -631,14 +859,9 @@ public sealed partial class MainWindow : Window
                     Spacing = 10,
                     Children =
                     {
-                        baseUrlBox,
-                        endpointHelp,
-                        modelBox,
-                        presetGrid,
-                        embeddingModelBox,
-                        apiKeyBox,
-                        savedKeyLabel,
-                        clearKeyBox,
+                        providerCombo,
+                        nvidiaPanel,
+                        ollamaPanel,
                         editModeCombo,
                         new StackPanel
                         {
@@ -685,18 +908,28 @@ public sealed partial class MainWindow : Window
 
                 void UpdateValidity()
                 {
-                    var endpointError = ValidateApiBaseUrl(baseUrlBox.Text);
+                    var isOllama = providerCombo.SelectedIndex == 1;
+                    var activeUrl = isOllama ? ollamaUrlBox.Text : baseUrlBox.Text;
+                    var activeModel = isOllama ? ollamaModelBox.Text : modelBox.Text;
+                    var endpointError = ValidateApiBaseUrl(activeUrl);
                     var sbUrlError = string.IsNullOrWhiteSpace(supabaseUrlBox.Text)
                         ? null
                         : ValidateHttpsOnlyUrl(supabaseUrlBox.Text);
                     settingsError.Text = endpointError
                         ?? sbUrlError
-                        ?? (string.IsNullOrWhiteSpace(modelBox.Text) ? "Enter a model name." : string.Empty);
+                        ?? (string.IsNullOrWhiteSpace(activeModel) ? "Enter a model name." : string.Empty);
                     dialog.IsPrimaryButtonEnabled = settingsError.Text.Length == 0;
                 }
 
+                providerCombo.SelectionChanged += (_, _) =>
+                {
+                    SyncProviderVisibility();
+                    UpdateValidity();
+                };
                 baseUrlBox.TextChanged += (_, _) => UpdateValidity();
                 modelBox.TextChanged += (_, _) => UpdateValidity();
+                ollamaUrlBox.TextChanged += (_, _) => UpdateValidity();
+                ollamaModelBox.TextChanged += (_, _) => UpdateValidity();
                 supabaseUrlBox.TextChanged += (_, _) => UpdateValidity();
                 UpdateValidity();
 
@@ -705,30 +938,21 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
-                var clearKey = clearKeyBox.IsChecked == true;
-                var updatedKey = clearKey
-                    ? string.Empty
-                    : string.IsNullOrWhiteSpace(apiKeyBox.Password)
-                        ? _aiSettings.ApiKey
-                        : apiKeyBox.Password.Trim();
-                var updatedSettings = _aiSettings with
+                var clearNvidiaKey = clearKeyBox.IsChecked == true;
+                var clearOllamaKey = clearOllamaKeyBox.IsChecked == true;
+                var updatedSettings = BuildCandidateSettings() with
                 {
-                    BaseUrl = baseUrlBox.Text.Trim(),
-                    Model = modelBox.Text.Trim(),
-                    EmbeddingModel = embeddingModelBox.Text.Trim(),
-                    ApiKey = updatedKey,
                     SupabaseUrl = string.IsNullOrWhiteSpace(supabaseUrlBox.Text)
                         ? AiProviderSettings.DefaultSupabaseUrl
                         : supabaseUrlBox.Text.Trim(),
                     SupabasePublishableKey = string.IsNullOrWhiteSpace(supabaseKeyBox.Text)
                         ? AiProviderSettings.DefaultSupabasePublishableKey
                         : supabaseKeyBox.Text.Trim(),
-                    SupabaseUserEmail = supabaseEmailBox.Text.Trim(),
-                    EditMode = editModeCombo.SelectedIndex == 1 ? AiEditMode.Auto : AiEditMode.Review
+                    SupabaseUserEmail = supabaseEmailBox.Text.Trim()
                 };
                 try
                 {
-                    await _aiSettingsStore.SaveAsync(updatedSettings, clearKey);
+                    await _aiSettingsStore.SaveAsync(updatedSettings, clearNvidiaKey, clearOllamaKey);
                     _aiSettings = updatedSettings;
                     UpdateEditModeUi();
                     UpdateModelStatusText();
@@ -1165,7 +1389,7 @@ public sealed partial class MainWindow : Window
                             title,
                             content,
                             [],
-                            _aiSettings.Model,
+                            _aiSettings.EffectiveModel,
                             embedding is not null ? _aiSettings.EmbeddingModel.Trim() : null,
                             embedding,
                             DateTimeOffset.UtcNow,
@@ -1369,16 +1593,16 @@ public sealed partial class MainWindow : Window
                     ? Visibility.Visible
                     : Visibility.Collapsed;
 
-                var hasNvidiaKey = !string.IsNullOrWhiteSpace(_aiSettings.ApiKey) ||
-                                   !(Uri.TryCreate(_aiSettings.BaseUrl, UriKind.Absolute, out var uri) &&
-                                     uri.Host.Equals("integrate.api.nvidia.com", StringComparison.OrdinalIgnoreCase));
-                AiConfigureKeyButton.Visibility = hasNvidiaKey ? Visibility.Collapsed : Visibility.Visible;
+                var requiresNvidiaKey = Uri.TryCreate(_aiSettings.EffectiveBaseUrl, UriKind.Absolute, out var uri) &&
+                                        uri.Host.Equals("integrate.api.nvidia.com", StringComparison.OrdinalIgnoreCase);
+                var hasRequiredKey = !requiresNvidiaKey || !string.IsNullOrWhiteSpace(_aiSettings.EffectiveApiKey);
+                AiConfigureKeyButton.Visibility = hasRequiredKey ? Visibility.Collapsed : Visibility.Visible;
 
                 var modeNote = _aiSettings.EditMode == AiEditMode.Auto
                     ? "Auto \u00B7 Turbo mode active (edits apply immediately)."
                     : "Review mode active (confirm before applying edits).";
-                AiEmptyStateSubtitle.Text = hasNvidiaKey
-                    ? $"API key active globally across all folders. {modeNote} Press Enter to send (Shift+Enter for newline)."
+                AiEmptyStateSubtitle.Text = hasRequiredKey
+                    ? $"Provider ready ({_aiSettings.EffectiveModel}). {modeNote} Press Enter to send (Shift+Enter for newline)."
                     : "Configure an API key or endpoint access token in Settings to connect your model.";
             }
 
@@ -1787,8 +2011,8 @@ public sealed partial class MainWindow : Window
                 {
                     return;
                 }
-                if (string.IsNullOrWhiteSpace(_aiSettings.ApiKey) &&
-                    Uri.TryCreate(_aiSettings.BaseUrl, UriKind.Absolute, out var apiUri) &&
+                if (string.IsNullOrWhiteSpace(_aiSettings.EffectiveApiKey) &&
+                    Uri.TryCreate(_aiSettings.EffectiveBaseUrl, UriKind.Absolute, out var apiUri) &&
                     apiUri.Host.Equals("integrate.api.nvidia.com", StringComparison.OrdinalIgnoreCase))
                 {
                     const string keyMsg = "No NVIDIA API key is saved yet. Click the Settings (\u2699) icon above to paste your API key and click Test Connection.";

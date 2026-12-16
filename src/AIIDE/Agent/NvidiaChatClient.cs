@@ -185,9 +185,11 @@ public sealed class NvidiaChatClient
         AiProviderSettings settings,
         CancellationToken cancellationToken)
     {
-        if (Uri.TryCreate(settings.BaseUrl.Trim(), UriKind.Absolute, out var apiUri) &&
+        var activeUrl = settings.EffectiveBaseUrl.Trim();
+        var activeKey = settings.EffectiveApiKey;
+        if (Uri.TryCreate(activeUrl, UriKind.Absolute, out var apiUri) &&
             apiUri.Host.Equals("integrate.api.nvidia.com", StringComparison.OrdinalIgnoreCase) &&
-            string.IsNullOrWhiteSpace(settings.ApiKey))
+            string.IsNullOrWhiteSpace(activeKey))
         {
             throw new InvalidOperationException("Enter your NVIDIA API key (nvapi-...) before testing.");
         }
@@ -208,6 +210,63 @@ public sealed class NvidiaChatClient
         return (reply, sw.ElapsedMilliseconds);
     }
 
+    public async Task<IReadOnlyList<string>> ListModelsAsync(
+        AiProviderSettings settings,
+        CancellationToken cancellationToken)
+    {
+        var endpoint = BuildEndpoint(settings.EffectiveBaseUrl, "/models");
+        using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        ApplyRequestHeaders(request, endpoint, settings.EffectiveApiKey);
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+        using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseContentRead, timeoutCts.Token);
+        var body = await response.Content.ReadAsStringAsync(timeoutCts.Token);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException(
+                $"Model catalog returned {(int)response.StatusCode} ({response.ReasonPhrase}): {ReadErrorMessage(body)}",
+                null,
+                response.StatusCode);
+        }
+
+        using var doc = JsonDocument.Parse(body);
+        var models = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in data.EnumerateArray())
+            {
+                if (item.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                {
+                    var id = idEl.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        models.Add(id);
+                    }
+                }
+            }
+        }
+        else if (doc.RootElement.TryGetProperty("models", out var ollamaModels) && ollamaModels.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in ollamaModels.EnumerateArray())
+            {
+                if (item.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String)
+                {
+                    var name = nameEl.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        models.Add(name);
+                    }
+                }
+            }
+        }
+
+        return [.. models];
+    }
+
     public async Task<AiCompletion> CompleteAsync(
         AiProviderSettings settings,
         IReadOnlyList<AiMessage> messages,
@@ -217,14 +276,15 @@ public sealed class NvidiaChatClient
         bool? enableThinking = null,
         Action<string>? onStreamProgress = null)
     {
-        if (string.IsNullOrWhiteSpace(settings.Model))
+        if (string.IsNullOrWhiteSpace(settings.EffectiveModel))
         {
             throw new InvalidOperationException("Set a model name in AI Builder settings.");
         }
-        var endpoint = BuildEndpoint(settings.BaseUrl, "/chat/completions");
+        var endpoint = BuildEndpoint(settings.EffectiveBaseUrl, "/chat/completions");
 
         var hasImages = messages.Any(m => m.Images is { Count: > 0 });
-        var activeModel = settings.Model.Trim();
+        var activeModel = settings.EffectiveModel.Trim();
+        var activeApiKey = settings.EffectiveApiKey;
         var effectiveMaxTokens = hasImages ? Math.Min(maxTokens, VisionMaxTokens) : maxTokens;
         var useTools = includeTools;
         var useThinkingKwargs = !hasImages &&
@@ -263,10 +323,7 @@ public sealed class NvidiaChatClient
             };
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
             request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-            if (!string.IsNullOrWhiteSpace(settings.ApiKey))
-            {
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
-            }
+            ApplyRequestHeaders(request, endpoint, activeApiKey);
 
             using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             headerCts.CancelAfter(InitialResponseTimeout);
@@ -682,7 +739,7 @@ public sealed class NvidiaChatClient
 
         try
         {
-            var endpoint = BuildEndpoint(settings.BaseUrl, "/embeddings");
+            var endpoint = BuildEndpoint(settings.EffectiveBaseUrl, "/embeddings");
             var model = settings.EmbeddingModel.Trim();
             var inputText = text.Length > 8000 ? text[..8000] : text;
 
@@ -703,10 +760,7 @@ public sealed class NvidiaChatClient
             {
                 Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json")
             };
-            if (!string.IsNullOrWhiteSpace(settings.ApiKey))
-            {
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
-            }
+            ApplyRequestHeaders(request, endpoint, settings.EffectiveApiKey);
 
             using var response = await _httpClient.SendAsync(
                 request,
@@ -880,7 +934,20 @@ public sealed class NvidiaChatClient
         return result;
     }
 
-    private static Uri BuildEndpoint(string baseUrl, string suffixPath)
+    private static void ApplyRequestHeaders(HttpRequestMessage request, Uri endpoint, string? apiKey)
+    {
+        if (!string.IsNullOrWhiteSpace(apiKey))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey.Trim());
+        }
+        request.Headers.UserAgent.TryParseAdd("AIIDE/0.1");
+        if (endpoint.Host.Contains("ngrok", StringComparison.OrdinalIgnoreCase))
+        {
+            request.Headers.TryAddWithoutValidation("ngrok-skip-browser-warning", "true");
+        }
+    }
+
+    internal static Uri BuildEndpoint(string baseUrl, string suffixPath)
     {
         if (!Uri.TryCreate(baseUrl.Trim().TrimEnd('/'), UriKind.Absolute, out var baseUri))
         {
@@ -896,7 +963,7 @@ public sealed class NvidiaChatClient
                            string.Equals(baseUri.Host, "localhost", StringComparison.OrdinalIgnoreCase));
         if (baseUri.Scheme != Uri.UriSchemeHttps && !isLocalHttp)
         {
-            throw new InvalidOperationException("Use HTTPS for remote APIs. HTTP is allowed only for a local NIM endpoint.");
+            throw new InvalidOperationException("Use HTTPS for remote APIs. HTTP is allowed only for a local endpoint.");
         }
 
         if (baseUri.Scheme != Uri.UriSchemeHttp &&
@@ -905,15 +972,19 @@ public sealed class NvidiaChatClient
             throw new InvalidOperationException("The API base URL must use HTTP or HTTPS.");
         }
 
+        var root = baseUri.AbsoluteUri.TrimEnd('/');
         var path = baseUri.AbsolutePath.TrimEnd('/');
         if (path.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
         {
-            var root = baseUri.AbsoluteUri.TrimEnd('/');
             root = root[..^"/chat/completions".Length];
             return new Uri($"{root}{suffixPath}");
         }
+        if (string.IsNullOrEmpty(path))
+        {
+            return new Uri($"{root}/v1{suffixPath}");
+        }
 
-        return new Uri($"{baseUri.AbsoluteUri.TrimEnd('/')}{suffixPath}");
+        return new Uri($"{root}{suffixPath}");
     }
 
     private static string ReadErrorMessage(string body)

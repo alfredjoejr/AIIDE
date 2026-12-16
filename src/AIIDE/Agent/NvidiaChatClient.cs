@@ -11,9 +11,14 @@ public sealed class NvidiaChatClient
 {
     public const int TargetEmbeddingDimensions = 1024;
     private const int DefaultMaxTokens = 16384;
+    private const int VisionMaxTokens = 4096;
+    private const string DefaultNvidiaVisionModel = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+    private static readonly TimeSpan InitialResponseTimeout = TimeSpan.FromSeconds(90);
+    private static readonly TimeSpan StreamChunkTimeout = TimeSpan.FromSeconds(60);
+
     private readonly HttpClient _httpClient = new()
     {
-        Timeout = TimeSpan.FromMinutes(3)
+        Timeout = Timeout.InfiniteTimeSpan
     };
 
     private const string ToolDefinitions = """
@@ -190,7 +195,7 @@ public sealed class NvidiaChatClient
         var sw = Stopwatch.StartNew();
         var completion = await CompleteAsync(
             settings,
-            [new AiMessage("user", "Reply with the exact phrase: Nemotron online.")],
+            [new AiMessage("user", "Reply with the exact phrase: Endpoint online.")],
             includeTools: false,
             cancellationToken,
             maxTokens: 1024,
@@ -209,7 +214,8 @@ public sealed class NvidiaChatClient
         bool includeTools,
         CancellationToken cancellationToken,
         int maxTokens = DefaultMaxTokens,
-        bool? enableThinking = null)
+        bool? enableThinking = null,
+        Action<string>? onStreamProgress = null)
     {
         if (string.IsNullOrWhiteSpace(settings.Model))
         {
@@ -217,18 +223,26 @@ public sealed class NvidiaChatClient
         }
         var endpoint = BuildEndpoint(settings.BaseUrl, "/chat/completions");
 
+        var hasImages = messages.Any(m => m.Images is { Count: > 0 });
+        var activeModel = settings.Model.Trim();
+        var effectiveMaxTokens = hasImages ? Math.Min(maxTokens, VisionMaxTokens) : maxTokens;
         var useTools = includeTools;
-        var useThinkingKwargs = endpoint.Host.EndsWith("nvidia.com", StringComparison.OrdinalIgnoreCase) &&
-                                settings.Model.Contains("nemotron-3", StringComparison.OrdinalIgnoreCase);
-        string responseBody = string.Empty;
-        for (var attempt = 0; attempt < 3; attempt++)
+        var useThinkingKwargs = !hasImages &&
+                                endpoint.Host.EndsWith("nvidia.com", StringComparison.OrdinalIgnoreCase) &&
+                                activeModel.StartsWith("nvidia/nemotron-3-", StringComparison.OrdinalIgnoreCase);
+        var transientRetries = 0;
+
+        for (var attempt = 0; attempt < 5; attempt++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             var requestBody = new JsonObject
             {
-                ["model"] = settings.Model,
+                ["model"] = activeModel,
                 ["messages"] = BuildMessages(messages),
                 ["temperature"] = 0.2,
-                ["max_tokens"] = maxTokens
+                ["max_tokens"] = effectiveMaxTokens,
+                ["stream"] = true
             };
             if (useThinkingKwargs)
             {
@@ -247,62 +261,339 @@ public sealed class NvidiaChatClient
             {
                 Content = new StringContent(requestBody.ToJsonString(), Encoding.UTF8, "application/json")
             };
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+            request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
             if (!string.IsNullOrWhiteSpace(settings.ApiKey))
             {
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", settings.ApiKey);
             }
 
-            using var response = await _httpClient.SendAsync(
-                request,
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellationToken);
-            responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            if (response.IsSuccessStatusCode)
+            using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            headerCts.CancelAfter(InitialResponseTimeout);
+
+            HttpResponseMessage response;
+            try
+            {
+                response = await _httpClient.SendAsync(
+                    request,
+                    HttpCompletionOption.ResponseHeadersRead,
+                    headerCts.Token);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Timed out after {(int)InitialResponseTimeout.TotalSeconds}s waiting for {activeModel} to respond.");
+            }
+
+            using (response)
+            {
+                if (response.IsSuccessStatusCode)
+                {
+                    var mediaType = response.Content.Headers.ContentType?.MediaType;
+                    if (string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var jsonBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                        return ParseJsonCompletion(jsonBody);
+                    }
+
+                    await using var responseStream = await response.Content.ReadAsStreamAsync(cancellationToken);
+                    return await ParseSseStreamAsync(
+                        responseStream,
+                        onStreamProgress,
+                        StreamChunkTimeout,
+                        cancellationToken);
+                }
+
+                var statusCode = (int)response.StatusCode;
+                string responseBody;
+                try
+                {
+                    responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    responseBody = string.Empty;
+                }
+
+                var isTransient = statusCode is (int)HttpStatusCode.TooManyRequests or (int)HttpStatusCode.ServiceUnavailable or 502 or 504;
+                if (isTransient && transientRetries < 1)
+                {
+                    transientRetries++;
+                    var retrySeconds = response.Headers.RetryAfter?.Delta is { } delta
+                        ? Math.Clamp((int)Math.Ceiling(delta.TotalSeconds), 1, 5)
+                        : 2;
+                    onStreamProgress?.Invoke($"Rate limited ({statusCode}), retrying in {retrySeconds}s...");
+                    await Task.Delay(TimeSpan.FromSeconds(retrySeconds), cancellationToken);
+                    continue;
+                }
+
+                if (hasImages &&
+                    statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                    endpoint.Host.EndsWith("nvidia.com", StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(activeModel, DefaultNvidiaVisionModel, StringComparison.OrdinalIgnoreCase) &&
+                    (responseBody.Contains("multimodal", StringComparison.OrdinalIgnoreCase) ||
+                     responseBody.Contains("image", StringComparison.OrdinalIgnoreCase) ||
+                     responseBody.Contains("vision", StringComparison.OrdinalIgnoreCase)))
+                {
+                    activeModel = DefaultNvidiaVisionModel;
+                    useThinkingKwargs = false;
+                    effectiveMaxTokens = Math.Min(maxTokens, VisionMaxTokens);
+                    onStreamProgress?.Invoke($"Routing image via {DefaultNvidiaVisionModel}...");
+                    continue;
+                }
+
+                var supportsThinkingRetry = useThinkingKwargs &&
+                                            statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                                            responseBody.Contains("chat_template_kwargs", StringComparison.OrdinalIgnoreCase);
+                if (supportsThinkingRetry)
+                {
+                    useThinkingKwargs = false;
+                    continue;
+                }
+
+                var supportsToolRetry = useTools &&
+                                        statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                                        (responseBody.Contains("tool", StringComparison.OrdinalIgnoreCase) ||
+                                         responseBody.Contains("function", StringComparison.OrdinalIgnoreCase));
+                if (supportsToolRetry)
+                {
+                    useTools = false;
+                    continue;
+                }
+
+                var errorMessage = $"OpenAI-compatible API returned {statusCode} ({response.ReasonPhrase}): {ReadErrorMessage(responseBody)}";
+                if (hasImages &&
+                    statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                    (responseBody.Contains("image", StringComparison.OrdinalIgnoreCase) ||
+                     responseBody.Contains("vision", StringComparison.OrdinalIgnoreCase) ||
+                     responseBody.Contains("multimodal", StringComparison.OrdinalIgnoreCase) ||
+                     responseBody.Contains("string", StringComparison.OrdinalIgnoreCase)))
+                {
+                    errorMessage += " \u2014 This model may be text-only; switch to a vision model in Settings (e.g. nvidia/nemotron-3.5-super-vl-120b-a12b).";
+                }
+
+                throw new HttpRequestException(
+                    errorMessage,
+                    null,
+                    response.StatusCode);
+            }
+        }
+
+        throw new HttpRequestException("API request exceeded retry attempts.");
+    }
+
+    internal static async Task<AiCompletion> ParseSseStreamAsync(
+        Stream stream,
+        Action<string>? onStreamProgress,
+        TimeSpan chunkTimeout,
+        CancellationToken cancellationToken)
+    {
+        using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 8192, leaveOpen: true);
+        var contentBuilder = new StringBuilder();
+        var reasoningBuilder = new StringBuilder();
+        var toolCallsMap = new SortedDictionary<int, ToolCallAccumulator>();
+        var promptTokens = 0;
+        var completionTokens = 0;
+        var lastReportTicks = 0L;
+
+        void ReportProgress(string status, bool force = false)
+        {
+            if (onStreamProgress is null)
+            {
+                return;
+            }
+            var now = Environment.TickCount64;
+            if (!force && now - lastReportTicks < 200)
+            {
+                return;
+            }
+            lastReportTicks = now;
+            onStreamProgress(status);
+        }
+
+        while (true)
+        {
+            string? line;
+            using (var chunkCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            {
+                chunkCts.CancelAfter(chunkTimeout);
+                try
+                {
+                    line = await reader.ReadLineAsync(chunkCts.Token);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        $"Stream stalled for over {(int)chunkTimeout.TotalSeconds}s while waiting for model tokens.");
+                }
+            }
+
+            if (line is null)
             {
                 break;
             }
 
-            var statusCode = (int)response.StatusCode;
-            var supportsThinkingRetry = useThinkingKwargs &&
-                                        statusCode is (int)HttpStatusCode.BadRequest or 422 &&
-                                        responseBody.Contains("chat_template_kwargs", StringComparison.OrdinalIgnoreCase);
-            if (supportsThinkingRetry)
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0 || trimmed.StartsWith(':'))
             {
-                useThinkingKwargs = false;
+                continue;
+            }
+            if (!trimmed.StartsWith("data:", StringComparison.Ordinal))
+            {
+                if (trimmed.StartsWith('{'))
+                {
+                    // Fallback if a proxy returns plain JSON without an SSE header.
+                    var rest = await reader.ReadToEndAsync(cancellationToken);
+                    return ParseJsonCompletion(trimmed + rest);
+                }
                 continue;
             }
 
-            var supportsToolRetry = useTools &&
-                                    statusCode is (int)HttpStatusCode.BadRequest or 422 &&
-                                    (responseBody.Contains("tool", StringComparison.OrdinalIgnoreCase) ||
-                                     responseBody.Contains("function", StringComparison.OrdinalIgnoreCase));
-            if (supportsToolRetry)
+            var data = trimmed[5..].TrimStart();
+            if (data == "[DONE]")
             {
-                useTools = false;
+                break;
+            }
+
+            using var doc = JsonDocument.Parse(data);
+            var root = doc.RootElement;
+
+            if (root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+            {
+                if (usage.TryGetProperty("prompt_tokens", out var promptEl) && promptEl.TryGetInt32(out var pt))
+                {
+                    promptTokens = pt;
+                }
+                if (usage.TryGetProperty("completion_tokens", out var compEl) && compEl.TryGetInt32(out var ctVal))
+                {
+                    completionTokens = ctVal;
+                }
+            }
+
+            if (!root.TryGetProperty("choices", out var choices) ||
+                choices.ValueKind != JsonValueKind.Array ||
+                choices.GetArrayLength() == 0)
+            {
                 continue;
             }
 
-            var hasImages = messages.Any(m => m.Images is { Count: > 0 });
-            var errorMessage = $"NVIDIA-compatible API returned {statusCode} ({response.ReasonPhrase}): {ReadErrorMessage(responseBody)}";
-            if (hasImages &&
-                statusCode is (int)HttpStatusCode.BadRequest or 422 &&
-                (responseBody.Contains("image", StringComparison.OrdinalIgnoreCase) ||
-                 responseBody.Contains("vision", StringComparison.OrdinalIgnoreCase) ||
-                 responseBody.Contains("multimodal", StringComparison.OrdinalIgnoreCase) ||
-                 responseBody.Contains("string", StringComparison.OrdinalIgnoreCase)))
+            var choice = choices[0];
+            if (choice.TryGetProperty("message", out var fullMessage) && fullMessage.ValueKind == JsonValueKind.Object)
             {
-                errorMessage += " \u2014 This model may be text-only; switch to a vision model in Settings (e.g. nvidia/nemotron-3.5-super-vl-120b-a12b).";
+                var parsed = ParseChoiceMessage(fullMessage, promptTokens, completionTokens);
+                return parsed;
             }
 
-            throw new HttpRequestException(
-                errorMessage,
-                null,
-                response.StatusCode);
+            if (!choice.TryGetProperty("delta", out var delta) || delta.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            if (delta.TryGetProperty("reasoning_content", out var reasoningDelta) &&
+                reasoningDelta.ValueKind == JsonValueKind.String)
+            {
+                var chunk = reasoningDelta.GetString();
+                if (!string.IsNullOrEmpty(chunk))
+                {
+                    reasoningBuilder.Append(chunk);
+                    ReportProgress($"Thinking... (~{Math.Max(1, reasoningBuilder.Length / 4)} tok)");
+                }
+            }
+
+            if (delta.TryGetProperty("content", out var contentDelta))
+            {
+                var chunk = ExtractDeltaText(contentDelta);
+                if (!string.IsNullOrEmpty(chunk))
+                {
+                    contentBuilder.Append(chunk);
+                    ReportProgress($"Generating reply... (~{Math.Max(1, contentBuilder.Length / 4)} tok)");
+                }
+            }
+
+            if (delta.TryGetProperty("tool_calls", out var toolCallsDelta) &&
+                toolCallsDelta.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in toolCallsDelta.EnumerateArray())
+                {
+                    var index = item.TryGetProperty("index", out var indexEl) && indexEl.TryGetInt32(out var idx)
+                        ? idx
+                        : 0;
+                    if (!toolCallsMap.TryGetValue(index, out var acc))
+                    {
+                        acc = new ToolCallAccumulator();
+                        toolCallsMap[index] = acc;
+                    }
+                    if (item.TryGetProperty("id", out var idEl) && idEl.ValueKind == JsonValueKind.String)
+                    {
+                        var idPart = idEl.GetString();
+                        if (!string.IsNullOrEmpty(idPart))
+                        {
+                            acc.Id = idPart;
+                        }
+                    }
+                    if (item.TryGetProperty("function", out var fnEl) && fnEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (fnEl.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String)
+                        {
+                            acc.Name.Append(nameEl.GetString());
+                            ReportProgress($"Preparing {acc.Name}...", force: true);
+                        }
+                        if (fnEl.TryGetProperty("arguments", out var argsEl))
+                        {
+                            if (argsEl.ValueKind == JsonValueKind.String)
+                            {
+                                acc.Arguments.Append(argsEl.GetString());
+                            }
+                            else if (argsEl.ValueKind == JsonValueKind.Object)
+                            {
+                                acc.Arguments.Append(argsEl.GetRawText());
+                            }
+                        }
+                    }
+                }
+            }
         }
 
+        var toolCalls = toolCallsMap.Values
+            .Select(acc => new AiToolCall(
+                string.IsNullOrWhiteSpace(acc.Id) ? Guid.NewGuid().ToString("N") : acc.Id,
+                acc.Name.ToString(),
+                acc.Arguments.Length > 0 ? acc.Arguments.ToString() : "{}"))
+            .Where(tc => !string.IsNullOrWhiteSpace(tc.Name))
+            .ToList();
+
+        var finalContent = NormalizeAssistantContent(
+            contentBuilder.ToString(),
+            toolCalls.Count == 0 ? reasoningBuilder.ToString() : null);
+
+        return new AiCompletion(finalContent, toolCalls, promptTokens, completionTokens);
+    }
+
+    private static AiCompletion ParseJsonCompletion(string responseBody)
+    {
         using var document = JsonDocument.Parse(responseBody);
         var choice = document.RootElement.GetProperty("choices")[0];
         var assistant = choice.GetProperty("message");
+
+        var promptTokens = 0;
+        var completionTokens = 0;
+        if (document.RootElement.TryGetProperty("usage", out var usage))
+        {
+            if (usage.TryGetProperty("prompt_tokens", out var promptElement))
+            {
+                promptTokens = promptElement.GetInt32();
+            }
+            if (usage.TryGetProperty("completion_tokens", out var completionElement))
+            {
+                completionTokens = completionElement.GetInt32();
+            }
+        }
+
+        return ParseChoiceMessage(assistant, promptTokens, completionTokens);
+    }
+
+    private static AiCompletion ParseChoiceMessage(JsonElement assistant, int promptTokens, int completionTokens)
+    {
         var content = ExtractMessageContent(assistant);
 
         var toolCalls = new List<AiToolCall>();
@@ -322,21 +613,60 @@ public sealed class NvidiaChatClient
             }
         }
 
-        var promptTokens = 0;
-        var completionTokens = 0;
-        if (document.RootElement.TryGetProperty("usage", out var usage))
+        return new AiCompletion(content, toolCalls, promptTokens, completionTokens);
+    }
+
+    private static string? ExtractDeltaText(JsonElement contentElement)
+    {
+        if (contentElement.ValueKind == JsonValueKind.String)
         {
-            if (usage.TryGetProperty("prompt_tokens", out var promptElement))
+            return contentElement.GetString();
+        }
+        if (contentElement.ValueKind == JsonValueKind.Array)
+        {
+            var sb = new StringBuilder();
+            foreach (var part in contentElement.EnumerateArray())
             {
-                promptTokens = promptElement.GetInt32();
+                if (part.TryGetProperty("text", out var textElement) &&
+                    textElement.ValueKind == JsonValueKind.String)
+                {
+                    sb.Append(textElement.GetString());
+                }
             }
-            if (usage.TryGetProperty("completion_tokens", out var completionElement))
+            return sb.ToString();
+        }
+        return null;
+    }
+
+    private static string? NormalizeAssistantContent(string? raw, string? reasoningFallback)
+    {
+        if (!string.IsNullOrWhiteSpace(raw))
+        {
+            var closeThinkIndex = raw.LastIndexOf("</think>", StringComparison.OrdinalIgnoreCase);
+            if (closeThinkIndex >= 0)
             {
-                completionTokens = completionElement.GetInt32();
+                var afterThink = raw[(closeThinkIndex + "</think>".Length)..].Trim();
+                if (!string.IsNullOrWhiteSpace(afterThink))
+                {
+                    return afterThink;
+                }
             }
+            return raw;
         }
 
-        return new AiCompletion(content, toolCalls, promptTokens, completionTokens);
+        if (!string.IsNullOrWhiteSpace(reasoningFallback))
+        {
+            return reasoningFallback.Trim();
+        }
+
+        return null;
+    }
+
+    private sealed class ToolCallAccumulator
+    {
+        public string Id { get; set; } = string.Empty;
+        public StringBuilder Name { get; } = new();
+        public StringBuilder Arguments { get; } = new();
     }
 
     public async Task<float[]?> CreateEmbeddingAsync(

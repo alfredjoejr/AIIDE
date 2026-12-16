@@ -233,4 +233,57 @@ public sealed class WorkspaceToolsAndClientTests
         Assert.Equal("image_url", userContent[1].GetProperty("type").GetString());
         Assert.Equal("data:image/png;base64,iVBORw0KGgo=", userContent[1].GetProperty("image_url").GetProperty("url").GetString());
     }
+
+    [Fact]
+    public async Task NvidiaChatClient_ParseSseStreamAssemblesReasoningContentAndUsage()
+    {
+        var sse = string.Join("\n",
+        [
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"checking layout...\"}}]}",
+            "",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"from Vision\"}}]}",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45}}",
+            "data: [DONE]",
+            ""
+        ]);
+
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(sse));
+        var progressUpdates = new List<string>();
+        var completion = await NvidiaChatClient.ParseSseStreamAsync(
+            stream,
+            status => progressUpdates.Add(status),
+            TimeSpan.FromSeconds(10),
+            CancellationToken.None);
+
+        Assert.Equal("Hello from Vision", completion.Content);
+        Assert.Empty(completion.ToolCalls);
+        Assert.Equal(120, completion.PromptTokens);
+        Assert.Equal(45, completion.CompletionTokens);
+        Assert.NotEmpty(progressUpdates);
+    }
+
+    [Fact]
+    public async Task NvidiaChatClient_ParseSseStreamAssemblesFragmentedToolCalls()
+    {
+        var sse = string.Join("\n",
+        [
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_workspace_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"app/globals.css\\\"}\"}}]}}]}",
+            "data: [DONE]",
+            ""
+        ]);
+
+        await using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(sse));
+        var completion = await NvidiaChatClient.ParseSseStreamAsync(
+            stream,
+            onStreamProgress: null,
+            TimeSpan.FromSeconds(10),
+            CancellationToken.None);
+
+        Assert.Single(completion.ToolCalls);
+        Assert.Equal("call_1", completion.ToolCalls[0].Id);
+        Assert.Equal("read_workspace_file", completion.ToolCalls[0].Name);
+        Assert.Equal("{\"path\":\"app/globals.css\"}", completion.ToolCalls[0].Arguments);
+    }
 }

@@ -49,6 +49,12 @@ AIIDE/
 
 Open **AI Builder → Settings** to configure your OpenAI-compatible inference endpoint, chat model, optional embedding model, and API key (defaults use NVIDIA's endpoint and `nvidia/nemotron-3-ultra-550b-a55b`). Because all memory lives in AIIDE's storage layer rather than inside a single model provider, you can switch models at any time (for example NVIDIA NIM, DeepSeek, Kimi, or local OpenAI-compatible servers like Ollama/Qwen) and every session reads from the exact same project memory.
 
+### Connect a Google Colab model
+
+For a guided remote setup, [open the AIIDE Colab + Ollama starter notebook in Google Colab](https://colab.research.google.com/github/alfredjoejr/AIIDE/blob/main/docs/AIIDE-Colab-Ollama.ipynb) or view its [source in this repository](docs/AIIDE-Colab-Ollama.ipynb). It starts Ollama with `qwen2.5-coder:7b`, exposes an OpenAI-compatible API through ngrok, and places a Bearer-token gateway in front of the tunnel. In AIIDE Settings, paste the notebook's HTTPS base URL (ending in `/v1`), model name, and generated access token, then click **Test Connection**. The notebook runtime must remain active; its ngrok URL generally changes when you start a new runtime.
+
+The notebook asks for your ngrok authtoken privately and generates a separate AIIDE access token. Treat both tokens and the tunnel URL as private, and stop the Colab runtime when finished. This path uses Ollama's OpenAI-compatible chat-completions API; tool calling depends on the selected model and server compatibility.
+
 AIIDE implements four persistent memory layers:
 
 1. **Working Memory (Single Session)**: Injects active tab snippet, open tab list, and recent terminal output on every turn, and compacts older turns into a rolling SQLite summary (`conversation_summaries`) when the context budget fills.

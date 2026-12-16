@@ -189,7 +189,8 @@ public sealed class AiCodingAgent(
                     settings,
                     messages,
                     includeTools: tools.PendingEdit is null,
-                    cancellationToken);
+                    cancellationToken,
+                    onStreamProgress: status => progress?.Report(status));
                 promptTokens += completion.PromptTokens;
                 completionTokens += completion.CompletionTokens;
 

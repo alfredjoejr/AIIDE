@@ -294,9 +294,16 @@ public sealed partial class MainWindow : Window
                 await EnsureApiKeyLoadedAsync();
                 var baseUrlBox = new TextBox
                 {
-                    Header = "API base URL",
+                    Header = "OpenAI-compatible API base URL",
                     Text = _aiSettings.BaseUrl,
-                    PlaceholderText = "https://integrate.api.nvidia.com/v1"
+                    PlaceholderText = "https://<your-ngrok-domain>/v1"
+                };
+                var endpointHelp = new TextBlock
+                {
+                    Text = "Use the server's API root, ending in /v1 (not /chat/completions). For Colab, start the AIIDE starter notebook, then paste its HTTPS URL here. Use its access token below.",
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 12,
+                    Opacity = 0.78
                 };
                 var modelBox = new TextBox
                 {
@@ -331,6 +338,7 @@ public sealed partial class MainWindow : Window
                     {
                         new RowDefinition { Height = GridLength.Auto },
                         new RowDefinition { Height = GridLength.Auto },
+                        new RowDefinition { Height = GridLength.Auto },
                         new RowDefinition { Height = GridLength.Auto }
                     }
                 };
@@ -338,9 +346,9 @@ public sealed partial class MainWindow : Window
                 {
                     ("nemotron-3-ultra-550b", "nvidia/nemotron-3-ultra-550b-a55b", 0, 0),
                     ("nemotron-3.5-super-vl (Vision)", "nvidia/nemotron-3.5-super-vl-120b-a12b", 0, 1),
-                    ("nemotron-super-49b", "nvidia/llama-3.3-nemotron-super-49b-v1", 1, 0),
-                    ("nemotron-ultra-253b", "nvidia/llama-3.1-nemotron-ultra-253b-v1", 1, 1),
-                    ("nemotron-nano-8b", "nvidia/llama-3.1-nemotron-nano-8b-v1", 2, 0)
+                    ("nemotron-3-nano-omni (Vision)", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", 1, 0),
+                    ("nemotron-3.5-lightning-30b", "nvidia/nemotron-3.5-lightning-30b-a3b", 1, 1),
+                    ("nemotron-3.5-bolt-e4b", "nvidia/nemotron-3.5-bolt-e4b", 2, 0)
                 };
                 foreach (var (label, modelId, row, col) in presetButtons)
                 {
@@ -349,16 +357,20 @@ public sealed partial class MainWindow : Window
                     Grid.SetColumn(btn, col);
                     presetGrid.Children.Add(btn);
                 }
+                var colabModelButton = CreatePresetButton("qwen2.5-coder:7b (Colab notebook)", "qwen2.5-coder:7b");
+                Grid.SetRow(colabModelButton, 3);
+                Grid.SetColumnSpan(colabModelButton, 2);
+                presetGrid.Children.Add(colabModelButton);
 
                 var embeddingModelBox = new TextBox
                 {
                     Header = "Embedding model (optional, enables pgvector + local vector search)",
                     Text = _aiSettings.EmbeddingModel,
-                    PlaceholderText = "e.g. nvidia/nv-embedqa-e5-v5"
+                    PlaceholderText = "e.g. nvidia/nemotron-3.5-embed-1b"
                 };
                 var apiKeyBox = new PasswordBox
                 {
-                    Header = "API key / bearer token",
+                    Header = "API key / endpoint access token (Bearer)",
                     PlaceholderText = "Leave blank to keep the saved key"
                 };
                 var savedKeyLabel = new TextBlock
@@ -620,6 +632,7 @@ public sealed partial class MainWindow : Window
                     Children =
                     {
                         baseUrlBox,
+                        endpointHelp,
                         modelBox,
                         presetGrid,
                         embeddingModelBox,
@@ -746,7 +759,7 @@ public sealed partial class MainWindow : Window
                 {
                     return null;
                 }
-                return "Use HTTPS for remote endpoints; HTTP is allowed only for a local NIM service.";
+                return "Use HTTPS for remote endpoints; HTTP is allowed only for a local service.";
             }
 
             private static string? ValidateHttpsOnlyUrl(string value)
@@ -1366,7 +1379,7 @@ public sealed partial class MainWindow : Window
                     : "Review mode active (confirm before applying edits).";
                 AiEmptyStateSubtitle.Text = hasNvidiaKey
                     ? $"API key active globally across all folders. {modeNote} Press Enter to send (Shift+Enter for newline)."
-                    : "Add your NVIDIA API key in Settings once to use it globally across all folders.";
+                    : "Configure an API key or endpoint access token in Settings to connect your model.";
             }
 
             private async Task StartNewAgentChatAsync()
@@ -1430,27 +1443,111 @@ public sealed partial class MainWindow : Window
                 {
                     using var stream = await file.OpenReadAsync();
                     var length = stream.Size;
-                    if (length == 0 || length > MaxImageBytes)
+                    if (length == 0 || length > MaxImageBytes * 4)
                     {
-                        SetStatus($"Image '{file.Name}' must be under 5 MB.");
+                        SetStatus($"Image '{file.Name}' is too large.");
                         return;
                     }
 
-                    var bytes = new byte[length];
-                    using (var reader = new DataReader(stream))
+                    byte[]? rawBytes = null;
+                    if (length <= 250 * 1024)
                     {
+                        rawBytes = new byte[length];
+                        using var reader = new DataReader(stream);
                         await reader.LoadAsync((uint)length);
-                        reader.ReadBytes(bytes);
+                        reader.ReadBytes(rawBytes);
+                        stream.Seek(0);
                     }
 
-                    var dataUrl = $"data:{mime};base64,{Convert.ToBase64String(bytes)}";
-                    _pendingImages.Add(new AiImageAttachment(file.Name, mime, dataUrl, bytes.Length));
-                    SetStatus($"Attached {file.Name}");
+                    var (finalName, finalMime, optimizedBytes) = await EncodeOptimizedImageAsync(
+                        stream,
+                        file.Name,
+                        mime,
+                        rawBytes);
+                    if (optimizedBytes.Length > MaxImageBytes)
+                    {
+                        SetStatus($"Image '{file.Name}' stays above 5 MB even after compression.");
+                        return;
+                    }
+
+                    var dataUrl = $"data:{finalMime};base64,{Convert.ToBase64String(optimizedBytes)}";
+                    _pendingImages.Add(new AiImageAttachment(finalName, finalMime, dataUrl, optimizedBytes.Length));
+                    SetStatus($"Attached {finalName} ({Math.Max(1, optimizedBytes.Length / 1024)} KB)");
                 }
                 catch (Exception ex)
                 {
                     SetStatus($"Could not attach image: {ex.Message}");
                 }
+            }
+
+            private static async Task<(string FileName, string MimeType, byte[] Bytes)> EncodeOptimizedImageAsync(
+                IRandomAccessStream sourceStream,
+                string originalName,
+                string? originalMime,
+                byte[]? rawBytesIfLoaded)
+            {
+                const uint maxDimension = 1440;
+                const int directKeepMaxBytes = 250 * 1024;
+
+                var decoder = await BitmapDecoder.CreateAsync(sourceStream);
+                var width = decoder.PixelWidth;
+                var height = decoder.PixelHeight;
+
+                if (width <= maxDimension &&
+                    height <= maxDimension &&
+                    rawBytesIfLoaded is { Length: > 0 and <= directKeepMaxBytes } &&
+                    originalMime is not null)
+                {
+                    return (originalName, originalMime, rawBytesIfLoaded);
+                }
+
+                var targetWidth = width;
+                var targetHeight = height;
+                var longest = Math.Max(width, height);
+                if (longest > maxDimension && longest > 0)
+                {
+                    var scale = (double)maxDimension / longest;
+                    targetWidth = Math.Max(1u, (uint)Math.Round(width * scale));
+                    targetHeight = Math.Max(1u, (uint)Math.Round(height * scale));
+                }
+
+                var transform = new BitmapTransform
+                {
+                    ScaledWidth = targetWidth,
+                    ScaledHeight = targetHeight,
+                    InterpolationMode = BitmapInterpolationMode.Fant
+                };
+
+                using var decoded = await decoder.GetSoftwareBitmapAsync(
+                    BitmapPixelFormat.Bgra8,
+                    BitmapAlphaMode.Ignore,
+                    transform,
+                    ExifOrientationMode.RespectExifOrientation,
+                    ColorManagementMode.DoNotColorManage);
+
+                using var jpegStream = new InMemoryRandomAccessStream();
+                var qualityProps = new BitmapPropertySet
+                {
+                    {
+                        "ImageQuality",
+                        new BitmapTypedValue(0.85f, Windows.Foundation.PropertyType.Single)
+                    }
+                };
+                var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.JpegEncoderId, jpegStream, qualityProps);
+                encoder.SetSoftwareBitmap(decoded);
+                await encoder.FlushAsync();
+
+                jpegStream.Seek(0);
+                var resultBytes = new byte[jpegStream.Size];
+                using (var reader = new DataReader(jpegStream))
+                {
+                    await reader.LoadAsync((uint)jpegStream.Size);
+                    reader.ReadBytes(resultBytes);
+                }
+
+                var baseName = Path.GetFileNameWithoutExtension(originalName);
+                var jpegName = string.IsNullOrWhiteSpace(baseName) ? "image.jpg" : $"{baseName}.jpg";
+                return (jpegName, "image/jpeg", resultBytes);
             }
 
             private static string? GetImageMimeType(string fileName)
@@ -1479,32 +1576,23 @@ public sealed partial class MainWindow : Window
                 {
                     var bitmapRef = await dataPackage.GetBitmapAsync();
                     using var rawStream = await bitmapRef.OpenReadAsync();
-                    var decoder = await BitmapDecoder.CreateAsync(rawStream);
-                    using var softwareBitmap = await decoder.GetSoftwareBitmapAsync();
-                    using var pngStream = new InMemoryRandomAccessStream();
-                    var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, pngStream);
-                    encoder.SetSoftwareBitmap(softwareBitmap);
-                    await encoder.FlushAsync();
+                    var rawName = $"screenshot-{DateTime.Now:HHmmss}.png";
+                    var (finalName, finalMime, bytes) = await EncodeOptimizedImageAsync(
+                        rawStream,
+                        rawName,
+                        originalMime: null,
+                        rawBytesIfLoaded: null);
 
-                    if (pngStream.Size > MaxImageBytes)
+                    if (bytes.Length > MaxImageBytes)
                     {
                         SetStatus("Pasted screenshot exceeds the 5 MB limit.");
                         return;
                     }
 
-                    pngStream.Seek(0);
-                    var bytes = new byte[pngStream.Size];
-                    using (var reader = new DataReader(pngStream))
-                    {
-                        await reader.LoadAsync((uint)pngStream.Size);
-                        reader.ReadBytes(bytes);
-                    }
-
-                    var name = $"screenshot-{DateTime.Now:HHmmss}.png";
-                    var dataUrl = $"data:image/png;base64,{Convert.ToBase64String(bytes)}";
-                    _pendingImages.Add(new AiImageAttachment(name, "image/png", dataUrl, bytes.Length));
+                    var dataUrl = $"data:{finalMime};base64,{Convert.ToBase64String(bytes)}";
+                    _pendingImages.Add(new AiImageAttachment(finalName, finalMime, dataUrl, bytes.Length));
                     await RefreshAttachmentsStripAsync();
-                    SetStatus($"Pasted {name}");
+                    SetStatus($"Pasted {finalName} ({Math.Max(1, bytes.Length / 1024)} KB)");
                 }
                 else if (dataPackage.Contains(StandardDataFormats.StorageItems))
                 {
@@ -1837,7 +1925,12 @@ public sealed partial class MainWindow : Window
                             _aiSettings,
                             standaloneMessages,
                             includeTools: false,
-                            ct);
+                            ct,
+                            onStreamProgress: status => DispatcherQueue.TryEnqueue(() =>
+                            {
+                                AiUsageText.Text = status;
+                                SetAiLiveActivity(status);
+                            }));
                         SetAiLiveActivity(null);
                         var reply = string.IsNullOrWhiteSpace(completion.Content)
                             ? "The model returned no text. Check the endpoint/model settings and try again."
@@ -1847,7 +1940,7 @@ public sealed partial class MainWindow : Window
                         UpdateModelStatusText();
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     SetAiLiveActivity(null);
                     if (!_revertingTurn)
@@ -1860,6 +1953,7 @@ public sealed partial class MainWindow : Window
                 {
                     SetAiLiveActivity(null);
                     AddAiChatEntry("AIIDE", $"Request failed: {exception.Message}");
+                    AiUsageText.Text = "Error";
                     SetStatus($"AI request failed: {exception.Message}");
                 }
                 finally

@@ -15,7 +15,7 @@ public sealed class AiCodingAgent(
     NvidiaChatClient client,
     SupabaseMemoryClient supabaseClient) : IMemoryToolHandler
 {
-    private const int MaxToolRounds = 15;
+    private const int MaxToolRounds = 25;
     private const int MaxContextHistoryCharacters = 180_000;
     private const int CompactionMessageThreshold = 32;
     private const int CompactionCharacterThreshold = 120_000;
@@ -288,6 +288,45 @@ public sealed class AiCodingAgent(
                 {
                     await memoryStore.SaveMessageAsync(conversationId, toolMessage);
                     messages.Add(toolMessage);
+                }
+            }
+
+            if (assistantMessages.Count == 0 && tools.PendingEdit is null)
+            {
+                onStreamingText?.Invoke(null);
+                progress?.Report("Synthesizing findings...");
+
+                if (messages.Count > 0 && messages[^1].Role == "tool")
+                {
+                    messages[^1] = messages[^1] with
+                    {
+                        Content = $"{messages[^1].Content}\n\n[System note: Tool call limit reached for this turn. Do not call any more tools; synthesize everything discovered so far and answer the user's request thoroughly.]"
+                    };
+                }
+
+                var synthesis = await client.CompleteAsync(
+                    settings,
+                    messages,
+                    includeTools: true,
+                    cancellationToken,
+                    onStreamProgress: status => progress?.Report(status),
+                    onPartialContent: text => onStreamingText?.Invoke(text),
+                    onApproximateOutputTokens: approx => onTokenProgress?.Invoke(promptTokens, completionTokens, approx),
+                    forceTextOnly: true);
+                promptTokens += synthesis.PromptTokens;
+                completionTokens += synthesis.CompletionTokens;
+                onTokenProgress?.Invoke(promptTokens, completionTokens, 0);
+
+                if (!string.IsNullOrWhiteSpace(synthesis.Content))
+                {
+                    var finalAssistant = new AiMessage(
+                        "assistant",
+                        synthesis.Content,
+                        PromptTokens: synthesis.PromptTokens,
+                        CompletionTokens: synthesis.CompletionTokens);
+                    await memoryStore.SaveMessageAsync(conversationId, finalAssistant);
+                    messages.Add(finalAssistant);
+                    assistantMessages.Add(synthesis.Content);
                 }
             }
         }
@@ -819,7 +858,7 @@ public sealed class AiCodingAgent(
         return $"{prompt}\nActive file: {workingContext.ActiveTabPath}";
     }
 
-    private static IReadOnlyList<AiMessage> TrimHistory(IReadOnlyList<AiMessage> history)
+    internal static IReadOnlyList<AiMessage> TrimHistory(IReadOnlyList<AiMessage> history)
     {
         var selected = new List<AiMessage>();
         var totalCharacters = 0;
@@ -883,7 +922,20 @@ public sealed class AiCodingAgent(
         }
 
         selected.Reverse();
-        return selected;
+        var normalized = new List<AiMessage>(selected.Count + 2);
+        for (var i = 0; i < selected.Count; i++)
+        {
+            var item = selected[i];
+            normalized.Add(item);
+            if (item.Role == "tool" &&
+                i + 1 < selected.Count &&
+                selected[i + 1].Role != "tool" &&
+                selected[i + 1].Role != "assistant")
+            {
+                normalized.Add(new AiMessage("assistant", "(Completed workspace tool inspection.)"));
+            }
+        }
+        return normalized;
     }
 
     internal static string BuildSystemPrompt(
@@ -903,7 +955,7 @@ public sealed class AiCodingAgent(
         sb.AppendLine();
         sb.AppendLine("Core rules:");
         sb.AppendLine("- Answer greetings, general coding/concept questions, and questions about your model or the conversation directly in a single turn WITHOUT calling any tools. Only call tools when you actually need to inspect/edit/delete workspace files or save/search persistent project memory.");
-        sb.AppendLine("- Use workspace tools to inspect files on demand before editing; paths are workspace-relative.");
+        sb.AppendLine("- Use workspace tools to inspect files on demand before editing (paths are workspace-relative). When inspecting multiple files or searches, batch several read_workspace_file / search_workspace tool calls together in the SAME turn instead of one file per turn.");
         if (editMode == AiEditMode.Auto)
         {
             sb.AppendLine("- Execution mode: AUTO (TURBO). Calling propose_file_edit writes the complete replacement file directly to disk without approval (unless dirty in the editor). You may edit multiple files in one turn; report only applied edits and never claim tests ran unless the user runs them.");

@@ -293,7 +293,8 @@ public sealed class NvidiaChatClient
         bool? enableThinking = null,
         Action<string>? onStreamProgress = null,
         Action<string>? onPartialContent = null,
-        Action<int>? onApproximateOutputTokens = null)
+        Action<int>? onApproximateOutputTokens = null,
+        bool forceTextOnly = false)
     {
         if (string.IsNullOrWhiteSpace(settings.EffectiveModel))
         {
@@ -305,7 +306,7 @@ public sealed class NvidiaChatClient
             var nativeCompletion = await TryCompleteViaOllamaNativeAsync(
                 settings,
                 messages,
-                includeTools,
+                includeTools && !forceTextOnly,
                 cancellationToken,
                 maxTokens,
                 enableThinking,
@@ -325,6 +326,7 @@ public sealed class NvidiaChatClient
         var activeApiKey = settings.EffectiveApiKey;
         var effectiveMaxTokens = hasImages ? Math.Min(maxTokens, VisionMaxTokens) : maxTokens;
         var useTools = includeTools;
+        var useStreamUsage = true;
         var useThinkingKwargs = !hasImages &&
                                 endpoint.Host.EndsWith("nvidia.com", StringComparison.OrdinalIgnoreCase) &&
                                 activeModel.StartsWith("nvidia/nemotron-3-", StringComparison.OrdinalIgnoreCase);
@@ -342,6 +344,13 @@ public sealed class NvidiaChatClient
                 ["max_tokens"] = effectiveMaxTokens,
                 ["stream"] = true
             };
+            if (useStreamUsage)
+            {
+                requestBody["stream_options"] = new JsonObject
+                {
+                    ["include_usage"] = true
+                };
+            }
             if (useThinkingKwargs)
             {
                 requestBody["chat_template_kwargs"] = new JsonObject
@@ -352,7 +361,7 @@ public sealed class NvidiaChatClient
             if (useTools)
             {
                 requestBody["tools"] = JsonNode.Parse(ToolDefinitions);
-                requestBody["tool_choice"] = "auto";
+                requestBody["tool_choice"] = forceTextOnly ? "none" : "auto";
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -439,6 +448,14 @@ public sealed class NvidiaChatClient
                     continue;
                 }
 
+                if (useStreamUsage &&
+                    statusCode is (int)HttpStatusCode.BadRequest or 422 &&
+                    responseBody.Contains("stream_options", StringComparison.OrdinalIgnoreCase))
+                {
+                    useStreamUsage = false;
+                    continue;
+                }
+
                 var supportsThinkingRetry = useThinkingKwargs &&
                                             statusCode is (int)HttpStatusCode.BadRequest or 422 &&
                                             responseBody.Contains("chat_template_kwargs", StringComparison.OrdinalIgnoreCase);
@@ -451,7 +468,8 @@ public sealed class NvidiaChatClient
                 var supportsToolRetry = useTools &&
                                         statusCode is (int)HttpStatusCode.BadRequest or 422 &&
                                         (responseBody.Contains("tool", StringComparison.OrdinalIgnoreCase) ||
-                                         responseBody.Contains("function", StringComparison.OrdinalIgnoreCase));
+                                         responseBody.Contains("function", StringComparison.OrdinalIgnoreCase) ||
+                                         (forceTextOnly && responseBody.Contains("none", StringComparison.OrdinalIgnoreCase)));
                 if (supportsToolRetry)
                 {
                     useTools = false;

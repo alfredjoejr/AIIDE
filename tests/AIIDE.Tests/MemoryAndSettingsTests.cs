@@ -156,6 +156,35 @@ public sealed class MemoryAndSettingsTests
     }
 
     [Fact]
+    public void AiCodingAgent_TrimHistoryBridgesDanglingToolBeforeNextUserTurn()
+    {
+        var dangling = new List<AiMessage>
+        {
+            new("user", "q1"),
+            new("assistant", null, ToolCallsJson: "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search_workspace\",\"arguments\":\"{}\"}}]"),
+            new("tool", "res", ToolCallId: "c1", Name: "search_workspace"),
+            new("user", "q2")
+        };
+
+        var repaired = AiCodingAgent.TrimHistory(dangling);
+        Assert.Equal(5, repaired.Count);
+        Assert.Equal(["user", "assistant", "tool", "assistant", "user"], repaired.Select(m => m.Role).ToArray());
+
+        var valid = new List<AiMessage>
+        {
+            new("user", "q1"),
+            new("assistant", null, ToolCallsJson: "[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search_workspace\",\"arguments\":\"{}\"}}]"),
+            new("tool", "res", ToolCallId: "c1", Name: "search_workspace"),
+            new("assistant", "answer"),
+            new("user", "q2")
+        };
+
+        var unchanged = AiCodingAgent.TrimHistory(valid);
+        Assert.Equal(5, unchanged.Count);
+        Assert.Equal("answer", unchanged[3].Content);
+    }
+
+    [Fact]
     public async Task AiSettingsStore_GlobalApiKeySurvivesPreferenceSavesAndModeChanges()
     {
         using var temp = new TempDirectoryScope();

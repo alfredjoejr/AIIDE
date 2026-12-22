@@ -17,6 +17,9 @@ public sealed class AiCodingAgent(
 {
     private const int MaxToolRounds = 25;
     private const int MaxContextHistoryCharacters = 180_000;
+    private const int OllamaMaxContextHistoryCharacters = 32_000;
+    private const int OllamaMaxHistoryMessages = 20;
+    private const int MaxHistoricalToolOutputCharacters = 1_600;
     private const int CompactionMessageThreshold = 32;
     private const int CompactionCharacterThreshold = 120_000;
     private const int MinTailMessagesAfterCompaction = 12;
@@ -127,11 +130,16 @@ public sealed class AiCodingAgent(
             workspaceKey,
             workspaceName,
             force: false,
-            cancellationToken);
+            cancellationToken,
+            progress);
 
         var afterMessageId = summary?.SummarizedUpToMessageId ?? 0;
         var unsummarized = await memoryStore.GetMessagesAfterAsync(conversationId, afterMessageId, limit: 200);
-        var history = TrimHistory(unsummarized.Select(m => m.Message).ToList());
+        var isOllama = settings.ProviderKind == AiProviderKind.Ollama;
+        var history = TrimHistory(
+            unsummarized.Select(m => m.Message).ToList(),
+            maxCharacters: isOllama ? OllamaMaxContextHistoryCharacters : MaxContextHistoryCharacters,
+            maxMessages: isOllama ? OllamaMaxHistoryMessages : 40);
 
         // Layer 2: Repo Project Rules (AGENTS.md / .rules / .aiide/rules.md)
         var projectRules = await ProjectRulesLoader.LoadAsync(workspace, cancellationToken);
@@ -688,7 +696,8 @@ public sealed class AiCodingAgent(
         string workspaceKey,
         string workspaceName,
         bool force,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IProgress<string>? progress = null)
     {
         var existingSummary = await memoryStore.GetConversationSummaryAsync(conversationId);
         var afterId = existingSummary?.SummarizedUpToMessageId ?? 0;
@@ -720,30 +729,39 @@ public sealed class AiCodingAgent(
         var transcript = BuildCompactionTranscript(existingSummary?.Summary, evicted);
 
         string summaryText;
-        try
+        if (settings.ProviderKind == AiProviderKind.Ollama && !force)
         {
-            var compactionMessages = new List<AiMessage>
-            {
-                new("system", "Summarize the prior conversation concisely for working memory continuity. Preserve key user goals, file paths, decisions, errors encountered, and unresolved work. Keep under 300 words."),
-                new("user", transcript)
-            };
-            var response = await client.CompleteAsync(
-                settings,
-                compactionMessages,
-                includeTools: false,
-                cancellationToken,
-                maxTokens: 1024);
-            summaryText = string.IsNullOrWhiteSpace(response.Content)
-                ? BuildDeterministicDigest(existingSummary?.Summary, evicted)
-                : response.Content.Trim();
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch
-        {
+            // Keep local/single-GPU Ollama turns snappy by avoiding a blocking pre-turn compaction LLM call.
             summaryText = BuildDeterministicDigest(existingSummary?.Summary, evicted);
+        }
+        else
+        {
+            try
+            {
+                progress?.Report("Compacting older chat history...");
+                var compactionMessages = new List<AiMessage>
+                {
+                    new("system", "Summarize the prior conversation concisely for working memory continuity. Preserve key user goals, file paths, decisions, errors encountered, and unresolved work. Keep under 300 words."),
+                    new("user", transcript)
+                };
+                var response = await client.CompleteAsync(
+                    settings,
+                    compactionMessages,
+                    includeTools: false,
+                    cancellationToken,
+                    maxTokens: 1024);
+                summaryText = string.IsNullOrWhiteSpace(response.Content)
+                    ? BuildDeterministicDigest(existingSummary?.Summary, evicted)
+                    : response.Content.Trim();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                summaryText = BuildDeterministicDigest(existingSummary?.Summary, evicted);
+            }
         }
 
         await memoryStore.SaveConversationSummaryAsync(conversationId, summaryText, upToMessageId);
@@ -886,7 +904,11 @@ public sealed class AiCodingAgent(
         return $"{prompt}\nActive file: {workingContext.ActiveTabPath}";
     }
 
-    internal static IReadOnlyList<AiMessage> TrimHistory(IReadOnlyList<AiMessage> history)
+    internal static IReadOnlyList<AiMessage> TrimHistory(
+        IReadOnlyList<AiMessage> history,
+        int maxCharacters = MaxContextHistoryCharacters,
+        int maxMessages = 40,
+        int maxHistoricalToolChars = MaxHistoricalToolOutputCharacters)
     {
         var selected = new List<AiMessage>();
         var totalCharacters = 0;
@@ -909,23 +931,25 @@ public sealed class AiCodingAgent(
                 }
 
                 var groupSize = index - groupStart + 1;
+                var compactedGroup = new List<AiMessage>(groupSize);
                 var groupCharacters = 0;
-                for (var groupIndex = groupStart; groupIndex <= index; groupIndex++)
+                for (var groupIndex = index; groupIndex >= groupStart; groupIndex--)
                 {
-                    groupCharacters += (history[groupIndex].Content?.Length ?? 0) +
-                                       (history[groupIndex].ToolCallsJson?.Length ?? 0);
+                    var item = history[groupIndex].Role == "tool"
+                        ? CompactHistoricalToolMessage(history[groupIndex], maxHistoricalToolChars)
+                        : history[groupIndex];
+                    compactedGroup.Add(item);
+                    groupCharacters += (item.Content?.Length ?? 0) +
+                                       (item.ToolCallsJson?.Length ?? 0);
                 }
-                if (selected.Count + groupSize > 40 ||
+                if (selected.Count + groupSize > maxMessages ||
                     (selected.Count > 0 &&
-                     totalCharacters + groupCharacters > MaxContextHistoryCharacters))
+                     totalCharacters + groupCharacters > maxCharacters))
                 {
                     break;
                 }
 
-                for (var groupIndex = index; groupIndex >= groupStart; groupIndex--)
-                {
-                    selected.Add(history[groupIndex]);
-                }
+                selected.AddRange(compactedGroup);
                 totalCharacters += groupCharacters;
                 index = groupStart - 1;
                 continue;
@@ -938,8 +962,8 @@ public sealed class AiCodingAgent(
             }
 
             var size = (message.Content?.Length ?? 0) + (message.ToolCallsJson?.Length ?? 0);
-            if (selected.Count >= 40 ||
-                (selected.Count > 0 && totalCharacters + size > MaxContextHistoryCharacters))
+            if (selected.Count >= maxMessages ||
+                (selected.Count > 0 && totalCharacters + size > maxCharacters))
             {
                 break;
             }
@@ -964,6 +988,22 @@ public sealed class AiCodingAgent(
             }
         }
         return normalized;
+    }
+
+    private static AiMessage CompactHistoricalToolMessage(AiMessage message, int maxChars)
+    {
+        if (message.Role != "tool" ||
+            maxChars <= 0 ||
+            message.Content is not { Length: > 0 } content ||
+            content.Length <= maxChars)
+        {
+            return message;
+        }
+
+        return message with
+        {
+            Content = content[..maxChars] + "\n... [earlier turn tool output truncated; call read_workspace_file if full text is needed]"
+        };
     }
 
     internal static string BuildSystemPrompt(

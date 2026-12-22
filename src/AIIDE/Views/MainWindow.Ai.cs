@@ -644,11 +644,36 @@ public sealed partial class MainWindow : Window
                     testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                         Windows.UI.Color.FromArgb(255, 156, 220, 254));
                     testStatusLabel.Text = "Testing endpoint...";
+                    using var timerCts = new CancellationTokenSource();
+                    var startedAt = Environment.TickCount64;
+                    async Task RunElapsedTickerAsync(CancellationToken token)
+                    {
+                        try
+                        {
+                            using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+                            while (await timer.WaitForNextTickAsync(token))
+                            {
+                                if (token.IsCancellationRequested)
+                                {
+                                    break;
+                                }
+                                var elapsedSec = Math.Max(1, (int)((Environment.TickCount64 - startedAt) / 1000));
+                                testStatusLabel.Text = elapsedSec <= 3
+                                    ? $"Testing endpoint ({elapsedSec}s)..."
+                                    : $"Testing endpoint ({elapsedSec}s \u2014 loading model into GPU VRAM if cold)...";
+                            }
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                    }
+                    _ = RunElapsedTickerAsync(timerCts.Token);
                     try
                     {
                         var (reply, elapsedMs) = await _nvidiaClient.TestConnectionAsync(
                             candidateSettings,
                             CancellationToken.None);
+                        timerCts.Cancel();
                         await _aiSettingsStore.SaveAsync(
                             candidateSettings,
                             clearApiKey: clearKeyBox.IsChecked == true,
@@ -677,12 +702,14 @@ public sealed partial class MainWindow : Window
                     }
                     catch (Exception ex)
                     {
+                        timerCts.Cancel();
                         testStatusLabel.Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                             Windows.UI.Color.FromArgb(255, 244, 135, 113));
                         testStatusLabel.Text = $"Connection failed: {ex.Message}";
                     }
                     finally
                     {
+                        timerCts.Cancel();
                         testConnectionButton.IsEnabled = true;
                     }
                 };

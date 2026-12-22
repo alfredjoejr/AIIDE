@@ -185,6 +185,34 @@ public sealed class MemoryAndSettingsTests
     }
 
     [Fact]
+    public void AiCodingAgent_TrimHistoryCompactsStaleToolOutputsAndRespectsCharacterBudget()
+    {
+        var largeToolPayload = new string('x', 40_000);
+        var history = new List<AiMessage>
+        {
+            new("user", "inspect"),
+            new("assistant", null, ToolCallsJson: "[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"read_workspace_file\",\"arguments\":\"{\\\"path\\\":\\\"Big.cs\\\"}\"}}]"),
+            new("tool", largeToolPayload, ToolCallId: "t1", Name: "read_workspace_file"),
+            new("assistant", "done"),
+            new("user", "hi")
+        };
+
+        var trimmed = AiCodingAgent.TrimHistory(
+            history,
+            maxCharacters: 32_000,
+            maxMessages: 20,
+            maxHistoricalToolChars: 1_600);
+
+        Assert.Equal(5, trimmed.Count);
+        var toolMessage = trimmed.Single(m => m.Role == "tool");
+        Assert.NotNull(toolMessage.Content);
+        Assert.True(toolMessage.Content!.Length < 2_000);
+        Assert.Contains("earlier turn tool output truncated", toolMessage.Content);
+        var totalChars = trimmed.Sum(m => (m.Content?.Length ?? 0) + (m.ToolCallsJson?.Length ?? 0));
+        Assert.True(totalChars < 32_000);
+    }
+
+    [Fact]
     public async Task AiSettingsStore_GlobalApiKeySurvivesPreferenceSavesAndModeChanges()
     {
         using var temp = new TempDirectoryScope();

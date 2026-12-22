@@ -202,7 +202,7 @@ public sealed class NvidiaChatClient
             [new AiMessage("user", "Reply with the exact phrase: Endpoint online.")],
             includeTools: false,
             cancellationToken,
-            maxTokens: 1024,
+            maxTokens: 64,
             enableThinking: false);
         sw.Stop();
 
@@ -530,8 +530,7 @@ public sealed class NvidiaChatClient
                 ["options"] = new JsonObject
                 {
                     ["temperature"] = 0.2,
-                    ["num_predict"] = Math.Min(effectiveMaxTokens, 4096),
-                    ["num_ctx"] = ComputeOllamaNumCtx(messages, useTools)
+                    ["num_predict"] = Math.Min(effectiveMaxTokens, 4096)
                 }
             };
             if (thinkParam.HasValue)
@@ -1382,27 +1381,6 @@ public sealed class NvidiaChatClient
             result.Add(message);
         }
         return result;
-    }
-
-    internal static int ComputeOllamaNumCtx(IReadOnlyList<AiMessage> messages, bool includeTools)
-    {
-        var totalChars = includeTools ? 6000 : 0;
-        foreach (var message in messages)
-        {
-            totalChars += message.Content?.Length ?? 0;
-            totalChars += message.ToolCallsJson?.Length ?? 0;
-        }
-
-        var estimatedTokens = (totalChars / 3) + 4096;
-        if (estimatedTokens <= 16384)
-        {
-            return 16384;
-        }
-        if (estimatedTokens <= 32768)
-        {
-            return 32768;
-        }
-        return 65536;
     }
 
     internal static JsonArray BuildOllamaMessages(IReadOnlyList<AiMessage> messages)
